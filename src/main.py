@@ -34,6 +34,7 @@ Endpoints:
   GET  /health -> {"status":"ok"}
   POST /run    -> incremental (default) or {"rebuild": true}
   POST /run-testimonial, /run-survey, /run-acmf-survey -> one module only
+  POST /run-acmf-queue -> the ACMF offer queue (ITDO-556); {"dry_run": true} lists only
 """
 import os
 import re
@@ -1661,6 +1662,299 @@ def run_acmf_survey(dry_run=False):
     return stats
 
 
+
+# ================================================================ ACMF queue (ITDO-556)
+# Always-on ACMF Direct-Connect offer queue: finds eligible Arizona veterans, ranks
+# them (High triage > Moderate triage > check-in rules, oldest first), holds to a
+# daily total, and starts the offer flow (YELLOW_FLOW, the consolidated CONSOL
+# flow) only at a moment that does not cut into another conversation. Also starts
+# the YES follow-up flow N days after a Yes. Self-contained and a no-op unless
+# ACMF_QUEUE_GROUP is set; it starts nobody unless ACMF_QUEUE_LIVE=yes (otherwise
+# every run is list-only and returns who it would start and why).
+#
+# Interrupt rules (ITDO-576's table, applied here before 576 exists as a field):
+# a contact with an active run in a flow listed in ACMF_INTERRUPT_RULES may be
+# started once that run has had no activity for the listed hours; an active run in
+# any flow NOT listed means "not now" (576's default: not interruptible).
+ACMF_QUEUE_GROUP = os.environ.get("ACMF_QUEUE_GROUP")      # smart group: subscribed AZ veterans
+ACMF_QUEUE_LIVE = os.environ.get("ACMF_QUEUE_LIVE", "").strip().lower() == "yes"
+ACMF_QUEUE_TZ = ZoneInfo(os.environ.get("ACMF_QUEUE_TZ", "America/Phoenix"))
+ACMF_DAILY_CAP = int(os.environ.get("ACMF_DAILY_CAP", "12"))
+ACMF_LOOKBACK_DAYS = int(os.environ.get("ACMF_LOOKBACK_DAYS", "30"))
+ACMF_RUN_HOURS = os.environ.get("ACMF_RUN_HOURS", "9-16")  # local hours a run may start offers
+ACMF_WEEKDAYS = os.environ.get("ACMF_WEEKDAYS", "0,1,2,3,4")  # Mon=0
+ACMF_TRIAGE_FLOW = os.environ.get("ACMF_TRIAGE_FLOW")      # Triage Determination flow (optional)
+ACMF_INTERRUPT_RULES = os.environ.get("ACMF_INTERRUPT_RULES", "")  # "uuid:hours,uuid:hours"
+ACMF_GUARD_HOURS = float(os.environ.get("ACMF_GUARD_HOURS", "2"))
+ACMF_YES_AFTER_DAYS = int(os.environ.get("ACMF_YES_AFTER_DAYS", "5"))
+ACMF_CHECKIN_EVERY_DAYS = int(os.environ.get("ACMF_CHECKIN_EVERY_DAYS", "7"))  # cycledate + N = next check-in
+ACMF_PROVIDER = "ACMF"
+
+RANK_HIGH, RANK_MODERATE, RANK_CHECKIN = 1, 2, 3
+_TRIAGE_RANK = {"high concern": RANK_HIGH, "highconcern": RANK_HIGH,
+                "moderate concern": RANK_MODERATE, "moderateconcern": RANK_MODERATE}
+
+
+def _acmf_hours():
+    a, _, b = ACMF_RUN_HOURS.partition("-")
+    return int(a), int(b or a)
+
+
+def _acmf_weekdays():
+    return {int(x) for x in ACMF_WEEKDAYS.split(",") if x.strip() != ""}
+
+
+def acmf_interrupt_rules():
+    """{flow_uuid: hours of no activity after which a run in it may be interrupted}."""
+    rules = {}
+    for part in ACMF_INTERRUPT_RULES.split(","):
+        uid, _, hrs = part.strip().partition(":")
+        if uid and hrs:
+            rules[uid.strip()] = float(hrs)
+    return rules
+
+
+def _num(v):
+    try:
+        if v is None or str(v).strip() == "":
+            return None
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def acmf_checkin_rule(fields, now):
+    """The check-in route (the doc's "same as usual" rules), read from the contact's
+    own fields: latest check-in 0; last three add to 9 or less; last two add to 4 or
+    less; latest 3 or less. Only a latest check-in inside the lookback counts.
+    Returns the rule name or None."""
+    v = [_num(fields.get(f"recent_checkin_response_{i}")) for i in range(3)]
+    t0 = _parse_iso(fields.get("recent_checkin_date_0"))
+    if v[0] is None or t0 is None:
+        return None
+    if now - t0 > timedelta(days=ACMF_LOOKBACK_DAYS):
+        return None
+    if v[0] == 0:
+        return "checkin 0"
+    if all(x is not None for x in v) and sum(v) <= 9:
+        return "last 3 add to 9 or less"
+    if v[1] is not None and v[0] + v[1] <= 4:
+        return "last 2 add to 4 or less"
+    if v[0] <= 3:
+        return "checkin 3 or less"
+    return None
+
+
+def acmf_base_ok(fields):
+    """Belt and braces on top of the smart group: AZ, veteran, subscribed, not test."""
+    return (str(fields.get("state") or "").strip().upper() == "AZ"
+            and str(fields.get("usertype") or "").strip().lower() == "veteran"
+            and str(fields.get("subscribed") or "").strip().lower() == "yes"
+            and str(fields.get("testaccount") or "").strip().lower() != "yes")
+
+
+def acmf_triage_ranks(now):
+    """{contact uuid: (rank, determination time)} from Triage Determination runs in the
+    lookback — High and Moderate only."""
+    if not ACMF_TRIAGE_FLOW:
+        return {}
+    since = (now - timedelta(days=ACMF_LOOKBACK_DAYS)).isoformat()
+    out = {}
+    for run in iter_runs(ACMF_TRIAGE_FLOW, after=since):
+        det = str(((run.get("values") or {}).get("determination") or {}).get("value", "")).strip().lower()
+        rank = _TRIAGE_RANK.get(det)
+        if not rank:
+            continue
+        uid = (run.get("contact") or {}).get("uuid")
+        when = _parse_iso(run.get("created_on")) or now
+        if uid and (uid not in out or (rank, when) < out[uid]):
+            out[uid] = (rank, when)
+    return out
+
+
+def acmf_offered_from_sheet():
+    """uuids with an ACMF row on the Flow tab (every ACMF offer since July)."""
+    r = requests.post(f"{SHEET_SERVICE}/read", json={
+        "password": SHEET_PASSWORD, "sheetid": SHEET_ID, "tab": FLOW_TAB,
+        "mode": "all", "columns": ["uuid", "provider"]}, timeout=60)
+    r.raise_for_status()
+    return {str(x.get("uuid") or "").strip() for x in (r.json().get("rows") or [])
+            if str(x.get("provider") or "").strip() == ACMF_PROVIDER
+            and str(x.get("uuid") or "").strip()}
+
+
+def acmf_recent_offer_runs(since_iso):
+    """Offer-flow runs modified since `since_iso`: covers offers newer than the
+    nightly Flow-tab pull, today's count, and the Yes answers for the follow-up."""
+    return list(iter_runs(YELLOW_FLOW, after=since_iso))
+
+
+def _offer_provider(run):
+    row = yellow_flow_row(run)
+    return row["provider"] if row else ""
+
+
+def acmf_contact_ready(contact_uuid, fields, now, rules):
+    """(ready, reason). Not ready if: a scheduled check-in or referral follow-up is due
+    within ACMF_GUARD_HOURS; an active run in a flow not in the interrupt rules; or
+    an active run in a listed flow with activity more recent than its hours."""
+    guard = timedelta(hours=ACMF_GUARD_HOURS)
+    cyc = _parse_iso(fields.get("cycledate"))
+    if cyc is not None:
+        nxt = cyc + timedelta(days=ACMF_CHECKIN_EVERY_DAYS)
+        if now <= nxt <= now + guard:
+            return False, "check-in due soon"
+    fup = _parse_iso(fields.get("nextreferralfollowup"))
+    if fup is not None and now <= fup <= now + guard:
+        return False, "referral follow-up due soon"
+    since = (now - timedelta(days=8)).isoformat()
+    last_msg = None  # fetched only if there is an active run to judge
+    for run in _iter_pages("runs.json", {"contact": contact_uuid, "after": since}):
+        if run.get("exit_type") or run.get("exited_on"):
+            continue  # finished
+        flow = (run.get("flow") or {}).get("uuid")
+        name = (run.get("flow") or {}).get("name", flow)
+        if flow not in rules:
+            return False, f"in a flow that is not interrupted: {name}"
+        # "No response for N hours" is measured from the contact's last message in
+        # either direction, NOT the run's modified_on: a waiting check-in run keeps
+        # re-stamping modified_on through its timeouts with no message sent
+        # (read 2026-11-29: a run waiting since 11-21 showed modified_on today).
+        if last_msg is None:
+            stamps = [_parse_iso(m.get("created_on")) for m in
+                      _iter_pages("messages.json", {"contact": contact_uuid, "after": since})]
+            stamps = [t for t in stamps if t]
+            last_msg = max(stamps) if stamps else datetime.min.replace(tzinfo=timezone.utc)
+        if now - last_msg < timedelta(hours=rules[flow]):
+            return False, f"mid-conversation in {name}"
+    return True, ""
+
+
+def _textit_post(path, body):
+    r = requests.post(f"{TEXTIT_BASE}/{path}", json=body,
+                      headers={"Authorization": f"Token {TEXTIT_TOKEN}"}, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+
+def acmf_start(flow_uuid, contact_uuids):
+    if not contact_uuids:
+        return None
+    return _textit_post("flow_starts.json", {"flow": flow_uuid, "contacts": list(contact_uuids)})
+
+
+def _acmf_runs_left(local_now):
+    """Scheduled runs left today, this one included (hourly within ACMF_RUN_HOURS)."""
+    first, last = _acmf_hours()
+    return max(1, last - max(first, local_now.hour) + 1)
+
+
+def run_acmf_queue(now=None, live=None):
+    """One hourly pass. Returns stats with every decision (who, rank, rule, action,
+    reason); nothing is started unless live (default: ACMF_QUEUE_LIVE)."""
+    if not ACMF_QUEUE_GROUP:
+        return {}
+    live = ACMF_QUEUE_LIVE if live is None else live
+    now = now or datetime.now(timezone.utc)
+    local = now.astimezone(ACMF_QUEUE_TZ)
+    first, last = _acmf_hours()
+    stats = {"acmf_queue_live": live, "acmf_queue_local_time": local.strftime("%Y-%m-%d %H:%M"),
+             "decisions": [], "followups": []}
+    if local.weekday() not in _acmf_weekdays() or not (first <= local.hour <= last):
+        stats["acmf_queue_skipped"] = "outside run days or hours"
+        return stats
+
+    rules = acmf_interrupt_rules()
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    recent = acmf_recent_offer_runs((now - timedelta(days=ACMF_YES_AFTER_DAYS + 10)).isoformat())
+    offered = acmf_offered_from_sheet()
+    offered_today = set()
+    for run in recent:
+        uid = (run.get("contact") or {}).get("uuid")
+        if uid and _offer_provider(run) == ACMF_PROVIDER:
+            offered.add(uid)
+        created = _parse_iso(run.get("created_on"))
+        if uid and created and created.astimezone(ACMF_QUEUE_TZ) >= midnight:
+            offered_today.add(uid)
+    budget = max(0, ACMF_DAILY_CAP - len(offered_today))
+    allowance = -(-budget // _acmf_runs_left(local))  # ceiling division
+    stats.update({"acmf_offered_today": len(offered_today), "acmf_budget_left": budget,
+                  "acmf_allowance_this_run": allowance})
+
+    # candidates
+    triage = acmf_triage_ranks(now)
+    cands = []
+    contacts = {}
+    for c in _iter_pages("contacts.json", {"group": ACMF_QUEUE_GROUP}):
+        uid = c.get("uuid")
+        fields = c.get("fields") or {}
+        contacts[uid] = fields
+        if not uid or uid in offered or not acmf_base_ok(fields):
+            continue
+        if uid in triage:
+            rank, when = triage[uid]
+            cands.append((rank, when, uid, "triage High" if rank == RANK_HIGH else "triage Moderate"))
+            continue
+        rule = acmf_checkin_rule(fields, now)
+        if rule:
+            when = _parse_iso(fields.get("recent_checkin_date_0")) or now
+            cands.append((RANK_CHECKIN, when, uid, rule))
+    cands.sort(key=lambda x: (x[0], x[1]))
+    stats["acmf_candidates"] = len(cands)
+
+    picks = []
+    for rank, when, uid, rule in cands:
+        d = {"uuid": uid, "rank": rank, "rule": rule, "since": when.isoformat()}
+        if len(picks) >= allowance:
+            d.update(action="wait", reason="daily total or this run's share used")
+        else:
+            ok, why = acmf_contact_ready(uid, contacts.get(uid) or {}, now, rules)
+            if ok:
+                picks.append(uid)
+                d.update(action="start" if live else "would start", reason="")
+            else:
+                d.update(action="skip", reason=why)
+        stats["decisions"].append(d)
+        log.info("acmf-queue %s", d)
+    if live and picks:
+        acmf_start(YELLOW_FLOW, picks)
+    stats["acmf_started" if live else "acmf_would_start"] = len(picks)
+
+    # YES follow-up: a Yes on an ACMF offer, ACMF_YES_AFTER_DAYS or more ago, not yet followed up
+    due = []
+    for run in recent:
+        uid = (run.get("contact") or {}).get("uuid")
+        if not uid or _offer_provider(run) != ACMF_PROVIDER:
+            continue
+        if _coalesce_yesno(run.get("values") or {}, ["result_1", "result"]) != "Yes":
+            continue
+        created = _parse_iso(run.get("created_on"))
+        if not created or now - created < timedelta(days=ACMF_YES_AFTER_DAYS):
+            continue
+        due.append((uid, created))
+    fu_picks = []
+    for uid, created in due:
+        followed = any((_parse_iso(r.get("created_on")) or now) >= created
+                       for r in _iter_pages("runs.json", {"contact": uid, "flow": YES_FLOW,
+                                                          "after": created.isoformat()}))
+        f = {"uuid": uid, "offered": created.isoformat()}
+        if followed:
+            continue
+        fields = contacts.get(uid) or {}
+        ok, why = acmf_contact_ready(uid, fields, now, rules)
+        if ok:
+            fu_picks.append(uid)
+            f.update(action="start" if live else "would start", reason="")
+        else:
+            f.update(action="skip", reason=why)
+        stats["followups"].append(f)
+        log.info("acmf-queue followup %s", f)
+    if live and fu_picks:
+        acmf_start(YES_FLOW, fu_picks)
+    stats["acmf_followups_started" if live else "acmf_followups_would_start"] = len(fu_picks)
+    return stats
+
+
 # ================================================================================
 
 
@@ -1813,6 +2107,23 @@ def run_acmf_survey_endpoint():
         return jsonify({"status": "error", "error": str(e), "started": started}), 409
     except Exception as e:
         log.exception("acmf survey ingest failed")
+        return jsonify({"status": "error", "error": str(e), "started": started}), 500
+    return jsonify({"status": "ok", "started": started, **stats})
+
+
+@app.route("/run-acmf-queue", methods=["POST"])
+def run_acmf_queue_endpoint():
+    """ACMF offer queue only (ITDO-556) — nothing else touched. Body {"dry_run": true}
+    lists who it would start without starting anyone, even when ACMF_QUEUE_LIVE=yes."""
+    started = datetime.now(timezone.utc).isoformat()
+    if not ACMF_QUEUE_GROUP:
+        return jsonify({"status": "error", "error": "ACMF_QUEUE_GROUP not configured",
+                        "started": started}), 400
+    body = request.get_json(silent=True) or {}
+    try:
+        stats = run_acmf_queue(live=False if body.get("dry_run") else None)
+    except Exception as e:
+        log.exception("acmf queue failed")
         return jsonify({"status": "error", "error": str(e), "started": started}), 500
     return jsonify({"status": "ok", "started": started, **stats})
 

@@ -288,3 +288,30 @@ Cloud Build continuous-deploy trigger on push to `main`; Cloud Run service deplo
 `--no-allow-unauthenticated`. A Cloud Scheduler job calls `/run` with an OIDC token on the
 chosen cadence (hourly suggested; stagger it off the top of the hour if other scheduled
 jobs share the TextIt token).
+
+## ACMF offer queue (`POST /run-acmf-queue`)
+
+An always-on replacement for hand-picking the ACMF Direct-Connect offer. Each run (scheduled
+hourly on weekdays inside `ACMF_RUN_HOURS`, Arizona time):
+
+1. Counts today's ACMF offers (offer-flow runs created since local midnight) against
+   `ACMF_DAILY_CAP` (12) and takes this run's share of what is left, so the day's offers are
+   spread across the runs and a High found later in the day still gets a slot.
+2. Finds candidates among the contacts of `ACMF_QUEUE_GROUP` (a saved group of subscribed
+   Arizona veterans), re-checked in code: triage High, then triage Moderate (from
+   `ACMF_TRIAGE_FLOW` runs), then the check-in rules read from the contact's own fields —
+   latest check-in 0; last three add to 9 or less; last two add to 4 or less; latest 3 or less —
+   counting only a latest check-in inside `ACMF_LOOKBACK_DAYS` (30). Oldest first within a rank.
+3. Drops anyone already offered ACMF (an ACMF row on the `Flow` tab, or a recent offer-flow run).
+4. Starts a pick only at a safe moment: no check-in or referral follow-up due within
+   `ACMF_GUARD_HOURS`; no active run in a flow missing from `ACMF_INTERRUPT_RULES`; and for a
+   listed flow, at least its hours since the contact's last message.
+5. Starts the offer flow (`YELLOW_FLOW`) for the picks, and the YES follow-up flow (`YES_FLOW`)
+   for an ACMF Yes `ACMF_YES_AFTER_DAYS` (5) or more days ago that has no follow-up yet.
+
+Every decision (who, rank, rule, action, reason) is in the response and the service log. Nothing
+is started unless `ACMF_QUEUE_LIVE=yes`; `{"dry_run": true}` always lists only. No-op unless
+`ACMF_QUEUE_GROUP` is set. Settings: `ACMF_QUEUE_GROUP`, `ACMF_QUEUE_LIVE`, `ACMF_TRIAGE_FLOW`,
+`ACMF_INTERRUPT_RULES` (`flow-uuid:hours,…`), and optional `ACMF_QUEUE_TZ` (America/Phoenix),
+`ACMF_DAILY_CAP`, `ACMF_LOOKBACK_DAYS`, `ACMF_RUN_HOURS` (`9-16`), `ACMF_WEEKDAYS` (`0,1,2,3,4`),
+`ACMF_GUARD_HOURS` (2), `ACMF_YES_AFTER_DAYS` (5), `ACMF_CHECKIN_EVERY_DAYS` (7).
