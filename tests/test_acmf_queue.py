@@ -76,6 +76,25 @@ class CheckinRule(unittest.TestCase):
     def test_outside_lookback(self):
         self.assertIsNone(main.acmf_checkin_rule(fields(["0"], days_ago=31), NOW))
 
+    def test_all_time(self):
+        with mock.patch.object(main, "ACMF_LOOKBACK_DAYS", 0):
+            self.assertEqual(main.acmf_checkin_rule(fields(["0"], days_ago=400), NOW), "checkin 0")
+
+
+class OfferHistory(unittest.TestCase):
+    def test_sheet_and_run_merge_once(self):
+        t = NOW - timedelta(days=3)
+        run = {"contact": {"uuid": "a"}, "created_on": iso(t),
+               "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}
+        h = main.acmf_offer_history([("a", t, ""), ("b", t, "No")], [run])
+        self.assertEqual(h["a"], [(t.replace(microsecond=0), "Yes")])
+        self.assertEqual(h["b"], [(t.replace(microsecond=0), "No")])
+
+    def test_v4w_runs_ignored(self):
+        run = {"contact": {"uuid": "a"}, "created_on": iso(NOW),
+               "values": {"provider": {"value": "Vets4Warriors"}}}
+        self.assertEqual(main.acmf_offer_history([], [run]), {})
+
     def test_blank_score(self):
         self.assertIsNone(main.acmf_checkin_rule(fields([None]), NOW))
 
@@ -131,7 +150,7 @@ class Pass(unittest.TestCase):
         pages = lambda path, params: iter(contacts if path == "contacts.json" else contact_runs)
         with mock.patch.object(main, "_iter_pages", side_effect=pages), \
              mock.patch.object(main, "acmf_recent_offer_runs", return_value=list(recent)), \
-             mock.patch.object(main, "acmf_offered_from_sheet", return_value=set(sheet)), \
+             mock.patch.object(main, "acmf_offers_from_sheet", return_value=list(sheet)), \
              mock.patch.object(main, "acmf_triage_ranks", return_value=triage or {}), \
              mock.patch.object(main, "acmf_start") as start:
             stats = main.run_acmf_queue(now=now, live=live)
@@ -149,9 +168,59 @@ class Pass(unittest.TestCase):
         stats, start = self._run([self.c("a", ["0"])], live=True)
         start.assert_called_once_with(main.YELLOW_FLOW, ["a"])
 
-    def test_already_offered_excluded(self):
-        stats, _ = self._run([self.c("a", ["0"])], sheet={"a"})
+    def test_offered_for_this_event_excluded(self):
+        # offered (no reply) after the qualifying check-in: the same event is not offered twice
+        stats, _ = self._run([self.c("a", ["0"], days_ago=5)], sheet=[("a", NOW - timedelta(days=4), "")])
         self.assertEqual(stats["acmf_candidates"], 0)
+        self.assertEqual(stats["acmf_excluded"][0]["uuid"], "a")
+
+    def test_no_reply_offered_again_on_a_newer_event(self):
+        stats, _ = self._run([self.c("a", ["0"], days_ago=1)], sheet=[("a", NOW - timedelta(days=4), "")])
+        self.assertEqual(stats["acmf_candidates"], 1)
+
+    def test_yes_within_six_months_excluded(self):
+        stats, _ = self._run([self.c("a", ["0"], days_ago=1)], sheet=[("a", NOW - timedelta(days=100), "Yes")])
+        self.assertEqual(stats["acmf_candidates"], 0)
+        self.assertIn("said Yes", stats["acmf_excluded"][0]["reason"])
+
+    def test_yes_after_six_months_eligible(self):
+        stats, _ = self._run([self.c("a", ["0"], days_ago=1)], sheet=[("a", NOW - timedelta(days=190), "Yes")])
+        self.assertEqual(stats["acmf_candidates"], 1)
+
+    def test_no_within_two_months_excluded(self):
+        stats, _ = self._run([self.c("a", ["0"], days_ago=1)], sheet=[("a", NOW - timedelta(days=30), "No")])
+        self.assertEqual(stats["acmf_candidates"], 0)
+        self.assertIn("said No", stats["acmf_excluded"][0]["reason"])
+
+    def test_no_after_two_months_eligible(self):
+        stats, _ = self._run([self.c("a", ["0"], days_ago=1)], sheet=[("a", NOW - timedelta(days=70), "No")])
+        self.assertEqual(stats["acmf_candidates"], 1)
+
+    def test_recent_offer_run_counts_as_an_offer(self):
+        run = [{"contact": {"uuid": "a"}, "created_on": iso(NOW - timedelta(days=3)),
+                "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "No"}}}]
+        stats, _ = self._run([self.c("a", ["0"], days_ago=1)], recent=run)
+        self.assertEqual(stats["acmf_candidates"], 0)
+
+    def test_old_triage_falls_back_to_newer_checkin(self):
+        # triage before the last offer is spent; the newer check-in still qualifies
+        stats, _ = self._run([self.c("a", ["0"], days_ago=1)], sheet=[("a", NOW - timedelta(days=10), "")],
+                             triage={"a": (1, NOW - timedelta(days=20))})
+        self.assertEqual([d["rule"] for d in stats["decisions"]], ["checkin 0"])
+
+    def test_all_time_lookback(self):
+        with mock.patch.object(main, "ACMF_LOOKBACK_DAYS", 0):
+            stats, _ = self._run([self.c("a", ["0"], days_ago=400)])
+        self.assertEqual(stats["acmf_candidates"], 1)
+
+    def test_followup_waits_for_a_weekday(self):
+        yes = [{"contact": {"uuid": "y"}, "created_on": iso(NOW - timedelta(days=7)),
+                "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
+        sunday = NOW - timedelta(days=1)
+        with mock.patch.object(main, "ACMF_WEEKDAYS", "0,1,2,3,4,5,6"):
+            stats, start = self._run([], recent=yes, live=True, now=sunday)
+        start.assert_not_called()
+        self.assertEqual(stats["acmf_followups_skipped"], "not a follow-up day")
 
     def test_not_az_excluded(self):
         stats, _ = self._run([self.c("a", ["0"], state="CA")])
