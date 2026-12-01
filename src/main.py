@@ -36,6 +36,7 @@ Endpoints:
   POST /run-testimonial, /run-survey, /run-acmf-survey -> one module only
   POST /run-acmf-queue -> the ACMF offer queue (ITDO-556); {"dry_run": true} lists only
 """
+import json
 import os
 import re
 import time
@@ -1695,6 +1696,14 @@ ACMF_GUARD_HOURS = float(os.environ.get("ACMF_GUARD_HOURS", "2"))
 ACMF_YES_AFTER_DAYS = int(os.environ.get("ACMF_YES_AFTER_DAYS", "5"))
 ACMF_CHECKIN_EVERY_DAYS = int(os.environ.get("ACMF_CHECKIN_EVERY_DAYS", "7"))  # cycledate + N = next check-in
 ACMF_PROVIDER = "ACMF"
+# The queue's own record of ACMF offers and their answers: a BigQuery table that every run reads
+# and brings up to date from TextIt's recent offer runs. People read the referral log; the queue
+# does not (the sheet is read once, by POST /seed-acmf-offers, to carry in the July pilot, which
+# TextIt no longer keeps).
+ACMF_OFFER_TABLE = os.environ.get("ACMF_OFFER_TABLE", "early-alert-responses.OPS.acmf_offers")
+# A run offers nobody if the record holds fewer offers than this. The record only grows, so
+# fewer means it was never seeded or was emptied; offering then could re-offer people it holds back.
+ACMF_OFFER_FLOOR = int(os.environ.get("ACMF_OFFER_FLOOR", "56"))
 
 RANK_HIGH, RANK_MODERATE, RANK_CHECKIN = 1, 2, 3
 _TRIAGE_RANK = {"high concern": RANK_HIGH, "highconcern": RANK_HIGH,
@@ -1787,7 +1796,8 @@ def acmf_triage_ranks(now):
 
 def acmf_offers_from_sheet():
     """[(uuid, offered at, answer)] for every ACMF row on the Flow tab (every ACMF offer
-    since July). answer is "Yes", "No", another category, or "" for no reply."""
+    since July). answer is "Yes", "No", another category, or "" for no reply. Read only by
+    seed_acmf_offers; the queue reads its own record."""
     r = requests.post(f"{SHEET_SERVICE}/read", json={
         "password": SHEET_PASSWORD, "sheetid": SHEET_ID, "tab": FLOW_TAB,
         "mode": "all", "columns": ["uuid", "provider", "response", "entry_timestamp"]}, timeout=60)
@@ -1802,10 +1812,129 @@ def acmf_offers_from_sheet():
     return out
 
 
+_METADATA_TOKEN = ("http://metadata.google.internal/computeMetadata/v1/instance/"
+                   "service-accounts/default/token")
+
+
+def _bq(sql, params=None):
+    """One standard-SQL statement through the BigQuery REST API, as the service's own account.
+    params: {name: value} (all STRING). Returns {"rows": [[str|None, ...]], "affected": int}.
+    Raises on any error, so a failed read or write fails the run rather than guessing."""
+    tok = requests.get(_METADATA_TOKEN, headers={"Metadata-Flavor": "Google"}, timeout=10)
+    tok.raise_for_status()
+    hdr = {"Authorization": f"Bearer {tok.json()['access_token']}"}
+    base = f"https://bigquery.googleapis.com/bigquery/v2/projects/{ACMF_OFFER_TABLE.split('.')[0]}"
+    body = {"query": sql, "useLegacySql": False, "timeoutMs": 60000, "maxResults": 10000}
+    if params:
+        body["parameterMode"] = "NAMED"
+        body["queryParameters"] = [{"name": k, "parameterType": {"type": "STRING"},
+                                    "parameterValue": {"value": v}} for k, v in params.items()]
+    r = requests.post(f"{base}/queries", headers=hdr, json=body, timeout=90)
+    r.raise_for_status()
+    res = r.json()
+    job = res.get("jobReference") or {}
+    rows, deadline = [], time.time() + 300
+    while True:
+        if res.get("jobComplete"):
+            rows += [[c.get("v") for c in row.get("f", [])] for row in res.get("rows", [])]
+            if not res.get("pageToken"):
+                break
+            q = {"pageToken": res["pageToken"], "maxResults": 10000}
+        else:
+            if time.time() > deadline:
+                raise RuntimeError(f"BigQuery job {job.get('jobId')} not done after 300s")
+            q = {"timeoutMs": 30000, "maxResults": 10000}
+        if job.get("location"):
+            q["location"] = job["location"]
+        r = requests.get(f"{base}/queries/{job.get('jobId')}", headers=hdr, params=q, timeout=90)
+        r.raise_for_status()
+        res = r.json()
+    return {"rows": rows, "affected": int(res.get("numDmlAffectedRows") or 0)}
+
+
+ACMF_OFFER_DDL = """CREATE TABLE IF NOT EXISTS `{t}` (
+  uuid STRING NOT NULL OPTIONS(description="TextIt contact uuid"),
+  offered_at TIMESTAMP NOT NULL OPTIONS(description="when the ACMF offer run started (TextIt created_on), to the second, UTC"),
+  answer STRING OPTIONS(description="Yes, No, another category, or blank for no reply"),
+  run_uuid STRING OPTIONS(description="TextIt run uuid; blank for rows carried in from the Flow tab"),
+  source STRING OPTIONS(description="where the row was first learned: flow_tab_seed or textit_run"),
+  updated_at TIMESTAMP OPTIONS(description="last change to the row")
+) OPTIONS(description="ITDO-556: the ACMF queue's own record of every ACMF offer and its answer. Written only by referral-journey-ingest.")"""
+
+ACMF_OFFER_MERGE = """MERGE `{t}` t
+USING (
+  SELECT JSON_VALUE(r, '$.uuid') AS uuid, TIMESTAMP(JSON_VALUE(r, '$.at')) AS offered_at,
+         JSON_VALUE(r, '$.answer') AS answer, NULLIF(JSON_VALUE(r, '$.run'), '') AS run_uuid
+  FROM UNNEST(JSON_QUERY_ARRAY(@rows)) AS r
+) s
+ON t.uuid = s.uuid AND t.offered_at = s.offered_at
+WHEN MATCHED AND s.answer != '' AND IFNULL(t.answer, '') != s.answer THEN
+  UPDATE SET answer = s.answer, run_uuid = IFNULL(t.run_uuid, s.run_uuid), updated_at = CURRENT_TIMESTAMP()
+WHEN MATCHED AND t.run_uuid IS NULL AND s.run_uuid IS NOT NULL THEN
+  UPDATE SET run_uuid = s.run_uuid, updated_at = CURRENT_TIMESTAMP()
+WHEN NOT MATCHED THEN
+  INSERT (uuid, offered_at, answer, run_uuid, source, updated_at)
+  VALUES (s.uuid, s.offered_at, s.answer, s.run_uuid, @source, CURRENT_TIMESTAMP())"""
+
+
+def acmf_offers_from_runs(runs):
+    """[(uuid, offered at, answer, run uuid)] for the ACMF offers among offer-flow runs."""
+    out = []
+    for run in runs:
+        row = yellow_flow_row(run)
+        if not row or row.get("provider") != ACMF_PROVIDER:
+            continue
+        when = _parse_iso(row.get("entry_timestamp"))
+        if row.get("uuid") and when is not None:
+            out.append((row["uuid"], when, row.get("response") or "", run.get("uuid") or ""))
+    return out
+
+
+def acmf_store_offers(offers, source):
+    """Bring the queue's offer record up to date with offers [(uuid, offered at, answer, run uuid)].
+    Keyed on contact and offer time to the second: a new offer is added; a known one takes a
+    newer non-blank answer (never blanked). Returns the number of rows added or changed."""
+    by = {}
+    for uid, when, ans, run in offers:
+        if not uid or when is None:
+            continue
+        at = when.astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old = by.get((uid, at)) or {"answer": "", "run": ""}
+        by[(uid, at)] = {"uuid": uid, "at": at, "answer": ans or old["answer"],
+                         "run": run or old["run"]}
+    if not by:
+        return 0
+    res = _bq(ACMF_OFFER_MERGE.format(t=ACMF_OFFER_TABLE),
+              {"rows": json.dumps(list(by.values())), "source": source})
+    return res["affected"]
+
+
+def acmf_offers_from_store():
+    """[(uuid, offered at, answer)] for every offer in the queue's record."""
+    res = _bq(f"SELECT uuid, CAST(UNIX_SECONDS(offered_at) AS STRING), IFNULL(answer, '') "
+              f"FROM `{ACMF_OFFER_TABLE}`")
+    return [(u, datetime.fromtimestamp(int(t), timezone.utc), a or "") for u, t, a in res["rows"]]
+
+
+def seed_acmf_offers(now=None):
+    """Create the queue's offer record if missing and carry in the Flow tab's ACMF rows, then
+    the recent offer runs (the run's answer wins, being the newer read). Safe to repeat."""
+    now = now or datetime.now(timezone.utc)
+    _bq(ACMF_OFFER_DDL.format(t=ACMF_OFFER_TABLE))
+    sheet = acmf_offers_from_sheet()
+    from_sheet = acmf_store_offers([(u, w, a, "") for u, w, a in sheet], "flow_tab_seed")
+    recent = acmf_recent_offer_runs((now - timedelta(days=ACMF_YES_AFTER_DAYS + 10)).isoformat())
+    from_runs = acmf_store_offers(acmf_offers_from_runs(recent), "textit_run")
+    held = len(acmf_offers_from_store())
+    return {"acmf_seed_sheet_rows": len(sheet),
+            "acmf_seed_sheet_rows_without_time": sum(1 for _, w, _ in sheet if w is None),
+            "acmf_seed_changed_from_sheet": from_sheet, "acmf_seed_changed_from_runs": from_runs,
+            "acmf_offer_record": held, "acmf_offer_floor": ACMF_OFFER_FLOOR}
+
+
 def acmf_offer_history(sheet_offers, recent_runs):
-    """{uuid: [(offered at, answer)]} from the Flow tab and the recent offer-flow runs
-    (newer than the nightly pull). The same offer in both is kept once; the run's answer
-    wins, being the newer read."""
+    """{uuid: [(offered at, answer)]} from the queue's offer record and the recent offer-flow
+    runs. The same offer in both is kept once; the run's answer wins, being the newer read."""
     by = {}
     for uid, when, ans in sheet_offers:
         if when is not None:
@@ -1921,7 +2050,14 @@ def run_acmf_queue(now=None, live=None):
     rules = acmf_interrupt_rules()
     midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
     recent = acmf_recent_offer_runs((now - timedelta(days=ACMF_YES_AFTER_DAYS + 10)).isoformat())
-    history = acmf_offer_history(acmf_offers_from_sheet(), recent)
+    # the queue's own record, brought up to date first; the referral log is never read here
+    stats["acmf_offer_record_changed"] = acmf_store_offers(acmf_offers_from_runs(recent), "textit_run")
+    stored = acmf_offers_from_store()
+    stats["acmf_offer_record"] = len(stored)
+    if len(stored) < ACMF_OFFER_FLOOR:
+        raise RuntimeError(f"the offer record holds {len(stored)} offers, under the floor of "
+                           f"{ACMF_OFFER_FLOOR} (not seeded, or emptied): nobody offered")
+    history = acmf_offer_history(stored, recent)
     offered_today = set()
     for run in recent:
         uid = (run.get("contact") or {}).get("uuid")
@@ -2198,6 +2334,19 @@ def run_acmf_queue_endpoint():
         stats = run_acmf_queue(live=False if body.get("dry_run") else None)
     except Exception as e:
         log.exception("acmf queue failed")
+        return jsonify({"status": "error", "error": str(e), "started": started}), 500
+    return jsonify({"status": "ok", "started": started, **stats})
+
+
+@app.route("/seed-acmf-offers", methods=["POST"])
+def seed_acmf_offers_endpoint():
+    """Create the ACMF queue's offer record if missing and carry in the referral log's ACMF rows
+    (ITDO-556). Safe to repeat: rows already held are matched, never doubled."""
+    started = datetime.now(timezone.utc).isoformat()
+    try:
+        stats = seed_acmf_offers()
+    except Exception as e:
+        log.exception("acmf offer seed failed")
         return jsonify({"status": "error", "error": str(e), "started": started}), 500
     return jsonify({"status": "ok", "started": started, **stats})
 

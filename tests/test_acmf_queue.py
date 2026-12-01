@@ -22,6 +22,7 @@ from src import main  # noqa: E402
 _PATCHES = [
     mock.patch.object(main, "ACMF_QUEUE_GROUP", "g-az-vets"),
     mock.patch.object(main, "ACMF_INTERRUPT_RULES", "f-checkin:6,f-distress:6,f-resources:24"),
+    mock.patch.object(main, "ACMF_OFFER_FLOOR", 0),
 ]
 
 
@@ -156,10 +157,14 @@ class Pass(unittest.TestCase):
             return iter(contacts if path == "contacts.json" else contact_runs)
         with mock.patch.object(main, "_iter_pages", side_effect=pages), \
              mock.patch.object(main, "acmf_recent_offer_runs", return_value=list(recent)), \
-             mock.patch.object(main, "acmf_offers_from_sheet", return_value=list(sheet)), \
+             mock.patch.object(main, "acmf_offers_from_store", return_value=list(sheet)), \
+             mock.patch.object(main, "acmf_store_offers", return_value=0) as store, \
+             mock.patch.object(main, "acmf_offers_from_sheet",
+                               side_effect=AssertionError("the queue read the referral log")), \
              mock.patch.object(main, "acmf_triage_ranks", return_value=triage or {}), \
              mock.patch.object(main, "acmf_start") as start:
             stats = main.run_acmf_queue(now=now, live=live)
+        self.store = store
         return stats, start
 
     def c(self, uid, scores, days_ago=2, **extra):
@@ -297,3 +302,127 @@ class Pass(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def offer_run(uid, when, answer="", run_uuid="r1", provider="ACMF"):
+    vals = {"provider": {"value": provider}}
+    if answer:
+        vals["result_1"] = {"category": answer}
+    return {"uuid": run_uuid, "contact": {"uuid": uid}, "created_on": iso(when), "values": vals}
+
+
+class OfferRecord(unittest.TestCase):
+    """The queue's own BigQuery record of offers (replaces reading the referral log)."""
+
+    def _queue(self, stored, recent=(), floor=0):
+        with mock.patch.object(main, "ACMF_OFFER_FLOOR", floor), \
+             mock.patch.object(main, "_iter_pages", side_effect=lambda p, q: iter([])), \
+             mock.patch.object(main, "acmf_recent_offer_runs", return_value=list(recent)), \
+             mock.patch.object(main, "acmf_offers_from_store", return_value=list(stored)), \
+             mock.patch.object(main, "acmf_store_offers", return_value=1) as store, \
+             mock.patch.object(main, "acmf_offers_from_sheet",
+                               side_effect=AssertionError("the queue read the referral log")), \
+             mock.patch.object(main, "acmf_triage_ranks", return_value={}), \
+             mock.patch.object(main, "acmf_start") as start:
+            return main.run_acmf_queue(now=NOW, live=True), store, start
+
+    def test_under_the_floor_offers_nobody(self):
+        t = NOW - timedelta(days=100)
+        with self.assertRaises(RuntimeError) as e:
+            self._queue([("a", t, "Yes"), ("b", t, "No")], floor=56)
+        self.assertIn("under the floor of 56", str(e.exception))
+
+    def test_at_the_floor_runs(self):
+        t = NOW - timedelta(days=100)
+        stats, _, _ = self._queue([("a", t, "Yes"), ("b", t, "No")], floor=2)
+        self.assertEqual(stats["acmf_offer_record"], 2)
+
+    def test_recent_runs_are_written_before_the_read(self):
+        t = NOW - timedelta(days=2)
+        stats, store, _ = self._queue([], recent=[offer_run("a", t, "Yes", "r9"),
+                                                  offer_run("v", t, provider="Vets4Warriors")])
+        offers, source = store.call_args[0]
+        self.assertEqual(source, "textit_run")
+        self.assertEqual(offers, [("a", main._parse_iso(iso(t)), "Yes", "r9")])
+        self.assertEqual(stats["acmf_offer_record_changed"], 1)
+
+    def test_store_keeps_one_row_per_offer_second_and_its_answer(self):
+        t = datetime(2026, 7, 24, 13, 38, 32, 454911, tzinfo=timezone.utc)
+        with mock.patch.object(main, "_bq", return_value={"rows": [], "affected": 1}) as bq:
+            n = main.acmf_store_offers([("a", t, "", "r1"), ("a", t.replace(microsecond=0), "Yes", ""),
+                                        ("", t, "No", ""), ("b", None, "No", "")], "flow_tab_seed")
+        self.assertEqual(n, 1)
+        sql, params = bq.call_args[0]
+        self.assertIn("MERGE", sql)
+        self.assertEqual(params["source"], "flow_tab_seed")
+        import json
+        self.assertEqual(json.loads(params["rows"]),
+                         [{"uuid": "a", "at": "2026-07-24T13:38:32Z", "answer": "Yes", "run": "r1"}])
+
+    def test_store_nothing_makes_no_call(self):
+        with mock.patch.object(main, "_bq") as bq:
+            self.assertEqual(main.acmf_store_offers([], "textit_run"), 0)
+        bq.assert_not_called()
+
+    def test_merge_never_blanks_an_answer(self):
+        sql = main.ACMF_OFFER_MERGE
+        self.assertIn("WHEN MATCHED AND s.answer != ''", sql)
+
+    def test_read_from_store(self):
+        with mock.patch.object(main, "_bq", return_value={"rows": [["a", "1785000000", "Yes"],
+                                                                    ["b", "1785000060", ""]], "affected": 0}):
+            got = main.acmf_offers_from_store()
+        self.assertEqual(got[0], ("a", datetime.fromtimestamp(1785000000, timezone.utc), "Yes"))
+        self.assertEqual(got[1][2], "")
+
+    def test_seed_creates_then_sheet_then_runs(self):
+        t = NOW - timedelta(days=130)
+        calls = []
+        def store(offers, source):
+            calls.append((source, list(offers)))
+            return len(offers)
+        with mock.patch.object(main, "_bq", return_value={"rows": [], "affected": 0}) as bq, \
+             mock.patch.object(main, "acmf_offers_from_sheet", return_value=[("a", t, "Yes"), ("b", None, "")]), \
+             mock.patch.object(main, "acmf_recent_offer_runs", return_value=[offer_run("c", NOW, "", "r3")]), \
+             mock.patch.object(main, "acmf_store_offers", side_effect=store), \
+             mock.patch.object(main, "acmf_offers_from_store", return_value=[("a", t, "Yes"), ("c", NOW, "")]):
+            stats = main.seed_acmf_offers(now=NOW)
+        self.assertIn("CREATE TABLE IF NOT EXISTS", bq.call_args_list[0][0][0])
+        self.assertEqual([c[0] for c in calls], ["flow_tab_seed", "textit_run"])
+        self.assertEqual(calls[0][1][0], ("a", t, "Yes", ""))
+        self.assertEqual(stats["acmf_seed_sheet_rows"], 2)
+        self.assertEqual(stats["acmf_seed_sheet_rows_without_time"], 1)
+        self.assertEqual(stats["acmf_offer_record"], 2)
+
+
+class BigQueryRest(unittest.TestCase):
+    class R:
+        def __init__(self, body, ok=True):
+            self.body, self.ok = body, ok
+        def json(self):
+            return self.body
+        def raise_for_status(self):
+            if not self.ok:
+                raise RuntimeError("HTTP 400")
+
+    def test_waits_and_pages(self):
+        gets = [self.R({"access_token": "tok"}),
+                self.R({"jobComplete": True, "rows": [{"f": [{"v": "a"}]}], "pageToken": "p2"}),
+                self.R({"jobComplete": True, "rows": [{"f": [{"v": "b"}]}], "numDmlAffectedRows": "0"})]
+        post = self.R({"jobComplete": False, "jobReference": {"jobId": "j1", "location": "US"}})
+        with mock.patch.object(main.requests, "get", side_effect=gets) as g, \
+             mock.patch.object(main.requests, "post", return_value=post) as p:
+            res = main._bq("SELECT 1", {"x": "y"})
+        self.assertEqual(res["rows"], [["a"], ["b"]])
+        body = p.call_args[1]["json"]
+        self.assertFalse(body["useLegacySql"])
+        self.assertEqual(body["queryParameters"][0]["parameterValue"]["value"], "y")
+        self.assertIn("/queries/j1", g.call_args_list[1][0][0])
+        self.assertEqual(g.call_args_list[2][1]["params"]["pageToken"], "p2")
+        self.assertIn("early-alert-responses", p.call_args[0][0])
+
+    def test_error_raises(self):
+        with mock.patch.object(main.requests, "get", return_value=self.R({"access_token": "t"})), \
+             mock.patch.object(main.requests, "post", return_value=self.R({}, ok=False)):
+            with self.assertRaises(RuntimeError):
+                main._bq("SELECT nonsense")

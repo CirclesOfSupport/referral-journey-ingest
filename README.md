@@ -303,7 +303,7 @@ hourly on `ACMF_WEEKDAYS` inside `ACMF_RUN_HOURS`, Arizona time):
    latest check-in 0; last three add to 9 or less; last two add to 4 or less; latest 3 or less —
    counting only a latest check-in inside `ACMF_LOOKBACK_DAYS` (30; `0` = all time). Oldest first
    within a rank. Triage determinations are read from the runs TextIt still returns.
-3. Holds back by the person's ACMF offers (the `Flow` tab's ACMF rows and recent offer-flow runs):
+3. Holds back by the person's ACMF offers, read from the queue's own offer record (below):
    a Yes is not offered again for `ACMF_YES_EXCLUDE_DAYS` (183), a No for `ACMF_NO_EXCLUDE_DAYS`
    (60); and the same event is never offered twice — the qualifying check-in or determination must
    be newer than the last ACMF offer, so someone who did not reply is offered again when they
@@ -321,4 +321,24 @@ is started unless `ACMF_QUEUE_LIVE=yes`; `{"dry_run": true}` always lists only. 
 `ACMF_INTERRUPT_RULES` (`flow-uuid:hours,…`), and optional `ACMF_QUEUE_TZ` (America/Phoenix),
 `ACMF_DAILY_CAP`, `ACMF_LOOKBACK_DAYS`, `ACMF_RUN_HOURS` (`9-16`), `ACMF_WEEKDAYS` (`0,1,2,3,4`),
 `ACMF_FOLLOWUP_WEEKDAYS` (`0,1,2,3,4`), `ACMF_YES_EXCLUDE_DAYS` (183), `ACMF_NO_EXCLUDE_DAYS` (60),
-`ACMF_GUARD_HOURS` (2), `ACMF_YES_AFTER_DAYS` (5), `ACMF_CHECKIN_EVERY_DAYS` (7).
+`ACMF_GUARD_HOURS` (2), `ACMF_YES_AFTER_DAYS` (5), `ACMF_CHECKIN_EVERY_DAYS` (7),
+`ACMF_OFFER_TABLE` (`early-alert-responses.OPS.acmf_offers`), `ACMF_OFFER_FLOOR` (56).
+
+### The queue's offer record (`POST /seed-acmf-offers`)
+
+The holds in step 3 need every ACMF offer and its answer back to the July pilot. TextIt keeps
+runs for about three months, and the referral log is a sheet people edit (a renamed or cleared
+column reads back blank, with no error) whose `Flow` tab keeps only each person's latest offer.
+So the queue keeps its own record: a BigQuery table (`ACMF_OFFER_TABLE`), one row per offer,
+keyed on contact and offer time to the second, with the answer, the TextIt run, where the row was
+first learned, and when it last changed. Each run first writes the offer-flow runs of the last
+`ACMF_YES_AFTER_DAYS` + 10 days into it (a new offer is added; a known one takes a newer non-blank
+answer, never a blank), then reads the whole record. A run whose record holds fewer than
+`ACMF_OFFER_FLOOR` offers offers nobody and answers 500: the record only grows, so fewer means it
+was never seeded or was emptied. The run writes the record even on a dry run (it records what
+TextIt already shows; it starts nothing).
+
+`POST /seed-acmf-offers` creates the table if it is missing, carries in the `Flow` tab's ACMF rows
+(the July pilot, which TextIt no longer returns), then the recent offer-flow runs. It is the only
+code path that reads the referral log for the queue, and it is safe to repeat. The service writes
+BigQuery through its REST API as the service's own account (no client library).
