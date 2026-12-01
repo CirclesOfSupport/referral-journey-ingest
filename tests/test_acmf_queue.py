@@ -37,6 +37,8 @@ def tearDownModule():
 
 # Monday 2026-11-30 10:30 Arizona time (UTC-7) = 17:30 UTC
 NOW = datetime(2026, 11, 30, 17, 30, tzinfo=timezone.utc)
+# the tests' offers predate the live cutoff; count them unless a test says otherwise
+main.ACMF_FOLLOWUP_SINCE = "2026-01-01T00:00:00+00:00"
 
 
 def iso(dt):
@@ -147,7 +149,11 @@ class Ready(unittest.TestCase):
 
 class Pass(unittest.TestCase):
     def _run(self, contacts, recent=(), sheet=(), contact_runs=(), triage=None, live=False, now=NOW):
-        pages = lambda path, params: iter(contacts if path == "contacts.json" else contact_runs)
+        def pages(path, params):
+            if path == "runs.json" and "contact" in params and "flow" in params:
+                # TextIt answers 400: "You may only specify one of the contact, flow parameters"
+                raise AssertionError("runs.json read with both contact and flow")
+            return iter(contacts if path == "contacts.json" else contact_runs)
         with mock.patch.object(main, "_iter_pages", side_effect=pages), \
              mock.patch.object(main, "acmf_recent_offer_runs", return_value=list(recent)), \
              mock.patch.object(main, "acmf_offers_from_sheet", return_value=list(sheet)), \
@@ -257,6 +263,30 @@ class Pass(unittest.TestCase):
                 "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
         stats, start = self._run([], recent=yes, live=True)
         start.assert_called_once_with(main.YES_FLOW, ["y"])
+
+    def test_no_followup_when_already_followed_up(self):
+        yes = [{"contact": {"uuid": "y"}, "created_on": iso(NOW - timedelta(days=6)),
+                "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
+        done = [{"flow": {"uuid": main.YES_FLOW}, "created_on": iso(NOW - timedelta(days=1)),
+                 "exit_type": "completed", "exited_on": iso(NOW - timedelta(days=1)), "modified_on": iso(NOW)}]
+        stats, start = self._run([], recent=yes, contact_runs=done, live=True)
+        start.assert_not_called()
+
+    def test_other_flows_runs_do_not_count_as_followup(self):
+        yes = [{"contact": {"uuid": "y"}, "created_on": iso(NOW - timedelta(days=6)),
+                "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
+        other = [{"flow": {"uuid": "f-other"}, "created_on": iso(NOW - timedelta(days=1)),
+                  "exit_type": "completed", "exited_on": iso(NOW - timedelta(days=1)), "modified_on": iso(NOW)}]
+        stats, start = self._run([], recent=yes, contact_runs=other, live=True)
+        start.assert_called_once_with(main.YES_FLOW, ["y"])
+
+    def test_no_followup_for_offers_before_the_queue(self):
+        yes = [{"contact": {"uuid": "y"}, "created_on": iso(NOW - timedelta(days=6)),
+                "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
+        with mock.patch.object(main, "ACMF_FOLLOWUP_SINCE", iso(NOW - timedelta(days=5))):
+            stats, start = self._run([], recent=yes, live=True)
+        start.assert_not_called()
+        self.assertEqual(stats["followups"], [])
 
     def test_no_followup_before_five_days(self):
         yes = [{"contact": {"uuid": "y"}, "created_on": iso(NOW - timedelta(days=3)),

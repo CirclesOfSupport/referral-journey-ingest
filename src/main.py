@@ -1686,6 +1686,9 @@ ACMF_WEEKDAYS = os.environ.get("ACMF_WEEKDAYS", "0,1,2,3,4")  # Mon=0; days offe
 ACMF_FOLLOWUP_WEEKDAYS = os.environ.get("ACMF_FOLLOWUP_WEEKDAYS", "0,1,2,3,4")  # days a YES follow-up may start
 ACMF_YES_EXCLUDE_DAYS = int(os.environ.get("ACMF_YES_EXCLUDE_DAYS", "183"))  # a Yes is not offered again for 6 months
 ACMF_NO_EXCLUDE_DAYS = int(os.environ.get("ACMF_NO_EXCLUDE_DAYS", "60"))     # a No is not offered again for 2 months
+# YES follow-ups cover only offers the queue started: its first live run was 2026-12-01 17:00Z.
+# Offers started by hand before that (e.g. 2026-11-24) are not followed up by the queue.
+ACMF_FOLLOWUP_SINCE = os.environ.get("ACMF_FOLLOWUP_SINCE", "2026-12-01T17:00:00+00:00")
 ACMF_TRIAGE_FLOW = os.environ.get("ACMF_TRIAGE_FLOW")      # Triage Determination flow (optional)
 ACMF_INTERRUPT_RULES = os.environ.get("ACMF_INTERRUPT_RULES", "")  # "uuid:hours,uuid:hours"
 ACMF_GUARD_HOURS = float(os.environ.get("ACMF_GUARD_HOURS", "2"))
@@ -1997,11 +2000,16 @@ def run_acmf_queue(now=None, live=None):
         created = _parse_iso(run.get("created_on"))
         if not created or now - created < timedelta(days=ACMF_YES_AFTER_DAYS):
             continue
+        if created < _parse_iso(ACMF_FOLLOWUP_SINCE):
+            continue  # an offer from before the queue's first run
         due.append((uid, created))
     fu_picks = []
     for uid, created in due:
-        followed = any((_parse_iso(r.get("created_on")) or now) >= created
-                       for r in _iter_pages("runs.json", {"contact": uid, "flow": YES_FLOW,
+        # TextIt's runs endpoint takes contact OR flow, never both (400), so read the
+        # contact's runs since the offer and keep the follow-up flow's.
+        followed = any((r.get("flow") or {}).get("uuid") == YES_FLOW
+                       and (_parse_iso(r.get("created_on")) or now) >= created
+                       for r in _iter_pages("runs.json", {"contact": uid,
                                                           "after": created.isoformat()}))
         f = {"uuid": uid, "offered": created.isoformat()}
         if followed:
