@@ -46,6 +46,18 @@ def iso(dt):
     return dt.isoformat().replace("+00:00", "Z")
 
 
+def referral_run(at, outcome="Success", run_uuid="ref1"):
+    """A finished run of the ACMF referral flow started at `at`. outcome: "Success", "Failure",
+    or None for a run that ended before the form post (county lookup failed)."""
+    vals = {"county": {"value": "Maricopa", "time": iso(at)}}
+    if outcome:
+        vals["acmf_submission"] = {"value": "200" if outcome == "Success" else "400",
+                                   "category": outcome, "time": iso(at + timedelta(seconds=1))}
+    return {"uuid": run_uuid, "flow": {"uuid": main.ACMF_FLOW}, "created_on": iso(at),
+            "modified_on": iso(at + timedelta(seconds=2)), "exit_type": "completed",
+            "exited_on": iso(at + timedelta(seconds=2)), "values": vals}
+
+
 def fields(scores, days_ago=2, **extra):
     f = {"state": "AZ", "usertype": "veteran", "subscribed": "Yes", "testaccount": None,
          "recent_checkin_date_0": iso(NOW - timedelta(days=days_ago)),
@@ -266,7 +278,8 @@ class Pass(unittest.TestCase):
     def test_followup_after_yes(self):
         yes = [{"contact": {"uuid": "y"}, "created_on": iso(NOW - timedelta(days=6)),
                 "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
-        stats, start = self._run([], recent=yes, live=True)
+        sent = [referral_run(NOW - timedelta(days=6))]
+        stats, start = self._run([], recent=yes, contact_runs=sent, live=True)
         start.assert_called_once_with(main.YES_FLOW, ["y"])
 
     def test_no_followup_when_already_followed_up(self):
@@ -281,7 +294,8 @@ class Pass(unittest.TestCase):
         yes = [{"contact": {"uuid": "y"}, "created_on": iso(NOW - timedelta(days=6)),
                 "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
         other = [{"flow": {"uuid": "f-other"}, "created_on": iso(NOW - timedelta(days=1)),
-                  "exit_type": "completed", "exited_on": iso(NOW - timedelta(days=1)), "modified_on": iso(NOW)}]
+                  "exit_type": "completed", "exited_on": iso(NOW - timedelta(days=1)), "modified_on": iso(NOW)},
+                 referral_run(NOW - timedelta(days=6))]
         stats, start = self._run([], recent=yes, contact_runs=other, live=True)
         start.assert_called_once_with(main.YES_FLOW, ["y"])
 
@@ -298,6 +312,157 @@ class Pass(unittest.TestCase):
                 "values": {"provider": {"value": "ACMF"}, "result_1": {"category": "Yes"}}}]
         stats, start = self._run([], recent=yes, live=True)
         start.assert_not_called()
+
+
+def yes_offer(uid, offered, yes_at, key="result_1", with_time=True, modified=None):
+    """An ACMF offer run started at `offered`, answered Yes at `yes_at` under result `key`."""
+    res = {"category": "Yes", "value": "yes"}
+    if with_time:
+        res["time"] = iso(yes_at)
+    return {"uuid": "offer-" + uid, "contact": {"uuid": uid}, "created_on": iso(offered),
+            "modified_on": iso(modified or (yes_at + timedelta(seconds=4))), "exit_type": "completed",
+            "values": {"provider": {"value": "ACMF"}, key: res}}
+
+
+class FollowUpFromTheYes(unittest.TestCase):
+    """The YES follow-up counts ACMF_YES_AFTER_DAYS from the Yes, and starts only once the
+    referral reached ACMF (a later re-send moves the clock). NOW is Monday 10:30 Arizona."""
+    _run = Pass._run  # the same stand-ins (and the contact+flow refusal) as the queue pass
+
+    def fu(self, offered, yes_at, contact_runs=(), now=NOW, **kw):
+        stats, start = self._run([], recent=[yes_offer("y", offered, yes_at, **kw)],
+                                 contact_runs=list(contact_runs), live=True, now=now)
+        return stats, start, (stats["followups"] or [{}])[0]
+
+    def test_yes_on_offer_day_followed_after_five_days(self):
+        yes_at = NOW - timedelta(days=5, hours=1)
+        stats, start, f = self.fu(yes_at - timedelta(minutes=5), yes_at, [referral_run(yes_at)])
+        start.assert_called_once_with(main.YES_FLOW, ["y"])
+        self.assertEqual(f["yes_at"], yes_at.isoformat())
+
+    def test_yes_on_day_two_waits_five_days_from_the_yes(self):
+        # offered 6 days ago (the old clock would start today), answered Yes 4 days ago
+        yes_at = NOW - timedelta(days=4)
+        stats, start, f = self.fu(NOW - timedelta(days=6), yes_at, [referral_run(yes_at)])
+        start.assert_not_called()
+        self.assertEqual(f["action"], "wait")
+        self.assertIn((yes_at + timedelta(days=5)).isoformat(), f["reason"])
+
+    def test_yes_on_day_two_followed_once_five_days_pass(self):
+        yes_at = NOW - timedelta(days=5, minutes=1)
+        stats, start, f = self.fu(NOW - timedelta(days=7), yes_at, [referral_run(yes_at)])
+        start.assert_called_once_with(main.YES_FLOW, ["y"])
+
+    def test_yes_after_the_second_nudge_uses_that_results_time(self):
+        yes_at = NOW - timedelta(days=4)
+        stats, start, f = self.fu(NOW - timedelta(days=6), yes_at, [referral_run(yes_at)], key="result")
+        self.assertEqual(f["yes_at"], yes_at.isoformat())
+        start.assert_not_called()
+
+    def test_yes_without_a_time_falls_back_to_modified_on(self):
+        mod = NOW - timedelta(days=4)
+        with self.assertLogs(main.log, "WARNING") as logs:
+            stats, start, f = self.fu(NOW - timedelta(days=6), mod, [referral_run(mod)],
+                                      with_time=False, modified=mod)
+        self.assertEqual(f["yes_at"], mod.isoformat())
+        self.assertIn("modified_on", logs.output[0])
+        start.assert_not_called()
+
+    def test_yes_time_falls_back_to_created_on_last(self):
+        run = yes_offer("y", NOW - timedelta(days=6), NOW, with_time=False)
+        del run["modified_on"]
+        self.assertEqual(main.acmf_yes_time(run), (NOW - timedelta(days=6), "created_on"))
+
+    def test_failed_referral_is_not_followed_up(self):
+        yes_at = NOW - timedelta(days=6)
+        stats, start, f = self.fu(yes_at, yes_at, [referral_run(yes_at, "Failure")])
+        start.assert_not_called()
+        self.assertEqual(f["action"], "none")
+        self.assertEqual(f["reason"], "referral not confirmed (1 failed)")
+
+    def test_county_lookup_stop_is_not_followed_up(self):
+        yes_at = NOW - timedelta(days=6)
+        stats, start, f = self.fu(yes_at, yes_at, [referral_run(yes_at, None)])
+        start.assert_not_called()
+        self.assertEqual(f["reason"], "referral not confirmed (1 failed)")
+
+    def test_no_referral_run_is_not_followed_up(self):
+        yes_at = NOW - timedelta(days=6)
+        stats, start, f = self.fu(yes_at, yes_at, [])
+        start.assert_not_called()
+        self.assertEqual(f["reason"], "referral not confirmed (no successful referral run)")
+
+    def test_referral_before_the_yes_does_not_count(self):
+        yes_at = NOW - timedelta(days=6)
+        stats, start, f = self.fu(yes_at - timedelta(hours=2), yes_at,
+                                  [referral_run(yes_at - timedelta(hours=1))])
+        start.assert_not_called()
+        self.assertEqual(f["action"], "none")
+
+    def test_resend_two_days_later_moves_the_clock(self):
+        yes_at = NOW - timedelta(days=6)
+        resend = yes_at + timedelta(days=2)
+        runs = [referral_run(yes_at, "Failure", "ref1"), referral_run(resend, "Success", "ref2")]
+        stats, start, f = self.fu(yes_at, yes_at, runs)
+        start.assert_not_called()
+        self.assertEqual(f["action"], "wait")
+        self.assertIn("re-sent", f["reason"])
+        self.assertEqual(f["referral_at"], (resend + timedelta(seconds=1)).isoformat())
+        # three days later (Thursday) the 5 days from the re-send have passed
+        stats, start, f = self.fu(yes_at, yes_at, runs, now=NOW + timedelta(days=3))
+        start.assert_called_once_with(main.YES_FLOW, ["y"])
+
+    def test_first_success_counts_not_a_later_one(self):
+        yes_at = NOW - timedelta(days=6)
+        runs = [referral_run(yes_at + timedelta(days=3), "Success", "ref2"),
+                referral_run(yes_at, "Success", "ref1")]
+        stats, start, f = self.fu(yes_at, yes_at, runs)
+        start.assert_called_once_with(main.YES_FLOW, ["y"])
+
+    def test_already_followed_up_stays_silent(self):
+        yes_at = NOW - timedelta(days=6)
+        done = {"flow": {"uuid": main.YES_FLOW}, "created_on": iso(NOW - timedelta(hours=20)),
+                "exit_type": "completed", "exited_on": iso(NOW), "modified_on": iso(NOW)}
+        stats, start, f = self.fu(yes_at, yes_at, [referral_run(yes_at), done])
+        start.assert_not_called()
+        self.assertEqual(stats["followups"], [])
+
+    def test_resend_a_week_late_is_still_inside_the_offer_window(self):
+        # worst case for the window: Yes on a Sunday after the 1 PM AZ run, re-sent a week
+        # later at the same time, so due on the Friday after that day's run and started the
+        # Monday after. The offer run must still be inside the recent-offer read then.
+        yes_at = datetime(2026, 11, 15, 20, 1, tzinfo=timezone.utc)    # Sun 1:01 PM AZ
+        resend = yes_at + timedelta(days=7)
+        monday = datetime(2026, 11, 30, 20, 0, 5, tzinfo=timezone.utc)  # Mon 1:00 PM AZ run
+        offer = yes_offer("y", yes_at - timedelta(minutes=1), yes_at)
+        seen = []
+
+        def recent_since(since_iso):
+            since = main._parse_iso(since_iso)
+            seen.append(since)
+            return [offer] if main._parse_iso(offer["modified_on"]) >= since else []
+
+        runs = [referral_run(yes_at, "Failure", "ref1"), referral_run(resend, "Success", "ref2")]
+        pages = lambda path, params: iter([] if path == "contacts.json" else runs)
+        with mock.patch.object(main, "ACMF_RUN_HOURS", "13-13"), \
+             mock.patch.object(main, "_iter_pages", side_effect=pages), \
+             mock.patch.object(main, "acmf_recent_offer_runs", side_effect=recent_since), \
+             mock.patch.object(main, "acmf_offers_from_store", return_value=[]), \
+             mock.patch.object(main, "acmf_store_offers", return_value=0), \
+             mock.patch.object(main, "acmf_triage_ranks", return_value={}), \
+             mock.patch.object(main, "acmf_start") as start:
+            friday = monday - timedelta(days=3)
+            stats = main.run_acmf_queue(now=friday, live=True)
+            self.assertEqual(stats["followups"][0]["action"], "wait")
+            stats = main.run_acmf_queue(now=monday, live=True)
+        start.assert_called_once_with(main.YES_FLOW, ["y"])
+        self.assertLess(seen[-1], yes_at)
+
+    def test_runs_read_never_names_contact_and_flow_together(self):
+        # the stand-in in Pass._run raises on contact+flow, as TextIt answers 400
+        yes_at = NOW - timedelta(days=6)
+        stats, start, f = self.fu(yes_at, yes_at, [referral_run(yes_at)])
+        start.assert_called_once()
 
 
 if __name__ == "__main__":

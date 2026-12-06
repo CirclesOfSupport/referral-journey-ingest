@@ -1669,9 +1669,10 @@ def run_acmf_survey(dry_run=False):
 # them (High triage > Moderate triage > check-in rules, oldest first), holds to a
 # daily total, and starts the offer flow (YELLOW_FLOW, the consolidated CONSOL
 # flow) only at a moment that does not cut into another conversation. Also starts
-# the YES follow-up flow N days after a Yes. Self-contained and a no-op unless
-# ACMF_QUEUE_GROUP is set; it starts nobody unless ACMF_QUEUE_LIVE=yes (otherwise
-# every run is list-only and returns who it would start and why).
+# the YES follow-up flow N days after a Yes, once that referral reached ACMF.
+# Self-contained and a no-op unless ACMF_QUEUE_GROUP is set; it starts nobody
+# unless ACMF_QUEUE_LIVE=yes (otherwise every run is list-only and returns who it
+# would start and why).
 #
 # Interrupt rules (ITDO-576's table, applied here before 576 exists as a field):
 # a contact with an active run in a flow listed in ACMF_INTERRUPT_RULES may be
@@ -2013,6 +2014,56 @@ def acmf_contact_ready(contact_uuid, fields, now, rules):
     return True, ""
 
 
+def acmf_yes_time(run):
+    """(when the Yes was given, where that time came from) for an offer run answered Yes.
+    The answer is read as _coalesce_yesno reads it (the latest stage with a Yes or No), and
+    its time is that result's own `time`. Falls back to the run's modified_on, then its
+    created_on, only if the result carries no time."""
+    values = run.get("values") or {}
+    key = None
+    for k in ("result_1", "result"):  # earliest stage first; a later Yes/No wins
+        if _cat(values, k) in ("Yes", "No"):
+            key = k
+    t = _parse_iso((values.get(key) or {}).get("time")) if key else None
+    if t is not None:
+        return t, "result time"
+    t = _parse_iso(run.get("modified_on"))
+    if t is not None:
+        return t, "modified_on"
+    return _parse_iso(run.get("created_on")), "created_on"
+
+
+# A referral run starts a few milliseconds after the Yes is saved; the minute of slack only
+# guards against TextIt writing one of the two stamps at a coarser precision.
+ACMF_REFERRAL_SLACK = timedelta(seconds=60)
+
+
+def acmf_referral_reached(contact_runs, yes_at):
+    """(when the referral reached ACMF, failed tries) for the Yes given at yes_at.
+    Looks at the contact's runs of the ACMF referral flow (ACMF_FLOW) started at or after the
+    Yes. Reached = the earliest such run whose `acmf_submission` result is Success (the form
+    answered 2xx); its result time is the moment. A run that ended Failure, or ended before
+    the form post (the county lookup failed, so no `acmf_submission`), is a failed try.
+    A later run — the referral re-sent by hand once the cause is fixed — counts the same way.
+    Returns (None, failed) when no run succeeded."""
+    reached, failed = None, 0
+    for r in contact_runs:
+        if (r.get("flow") or {}).get("uuid") != ACMF_FLOW:
+            continue
+        started = _parse_iso(r.get("created_on"))
+        if started is None or started < yes_at - ACMF_REFERRAL_SLACK:
+            continue
+        sub = (r.get("values") or {}).get("acmf_submission") or {}
+        if sub.get("category") != "Success":
+            if r.get("exit_type") or r.get("exited_on"):
+                failed += 1
+            continue
+        at = _parse_iso(sub.get("time")) or _parse_iso(r.get("modified_on")) or started
+        if reached is None or at < reached:
+            reached = at
+    return reached, failed
+
+
 def _textit_post(path, body):
     r = requests.post(f"{TEXTIT_BASE}/{path}", json=body,
                       headers={"Authorization": f"Token {TEXTIT_TOKEN}"}, timeout=60)
@@ -2119,14 +2170,16 @@ def run_acmf_queue(now=None, live=None):
         acmf_start(YELLOW_FLOW, picks)
     stats["acmf_started" if live else "acmf_would_start"] = len(picks)
 
-    # YES follow-up: a Yes on an ACMF offer, ACMF_YES_AFTER_DAYS or more ago, not yet followed up,
-    # started only on ACMF_FOLLOWUP_WEEKDAYS (a weekend day waits for Monday by default)
-    due = []
+    # YES follow-up: ACMF_YES_AFTER_DAYS after the Yes, and only once the referral reached ACMF
+    # (a referral re-sent later moves the clock to the re-send). Not yet followed up; started
+    # only on ACMF_FOLLOWUP_WEEKDAYS (a weekend day waits for Monday by default).
+    after_days = timedelta(days=ACMF_YES_AFTER_DAYS)
     if local.weekday() not in _acmf_weekdays(ACMF_FOLLOWUP_WEEKDAYS):
         stats["acmf_followups_skipped"] = "not a follow-up day"
         recent_for_followup = []
     else:
         recent_for_followup = recent
+    fu_picks = []
     for run in recent_for_followup:
         uid = (run.get("contact") or {}).get("uuid")
         if not uid or _offer_provider(run) != ACMF_PROVIDER:
@@ -2134,21 +2187,42 @@ def run_acmf_queue(now=None, live=None):
         if _coalesce_yesno(run.get("values") or {}, ["result_1", "result"]) != "Yes":
             continue
         created = _parse_iso(run.get("created_on"))
-        if not created or now - created < timedelta(days=ACMF_YES_AFTER_DAYS):
+        if not created:
             continue
         if created < _parse_iso(ACMF_FOLLOWUP_SINCE):
             continue  # an offer from before the queue's first run
-        due.append((uid, created))
-    fu_picks = []
-    for uid, created in due:
+        yes_at, yes_from = acmf_yes_time(run)
+        if yes_from != "result time":
+            log.warning("acmf-queue followup %s: the Yes has no time; using the run's %s",
+                        uid, yes_from)
+        f = {"uuid": uid, "offered": created.isoformat(), "yes_at": yes_at.isoformat()}
+        if now - yes_at < after_days:
+            # the referral cannot reach ACMF before the Yes, so it is not due either way
+            f.update(action="wait", reason=f"due {(yes_at + after_days).isoformat()} at the earliest")
+            stats["followups"].append(f)
+            log.info("acmf-queue followup %s", f)
+            continue
         # TextIt's runs endpoint takes contact OR flow, never both (400), so read the
-        # contact's runs since the offer and keep the follow-up flow's.
+        # contact's runs since the offer and keep the follow-up flow's and the referral flow's.
+        contact_runs = list(_iter_pages("runs.json", {"contact": uid, "after": created.isoformat()}))
         followed = any((r.get("flow") or {}).get("uuid") == YES_FLOW
                        and (_parse_iso(r.get("created_on")) or now) >= created
-                       for r in _iter_pages("runs.json", {"contact": uid,
-                                                          "after": created.isoformat()}))
-        f = {"uuid": uid, "offered": created.isoformat()}
+                       for r in contact_runs)
         if followed:
+            continue
+        sent_at, failed = acmf_referral_reached(contact_runs, yes_at)
+        if sent_at is None:
+            f.update(action="none", reason="referral not confirmed"
+                     + (f" ({failed} failed)" if failed else " (no successful referral run)"))
+            stats["followups"].append(f)
+            log.info("acmf-queue followup %s", f)
+            continue
+        start_at = max(yes_at, sent_at)
+        f["referral_at"] = sent_at.isoformat()
+        if now - start_at < after_days:
+            f.update(action="wait", reason=f"due {(start_at + after_days).isoformat()} (referral re-sent)")
+            stats["followups"].append(f)
+            log.info("acmf-queue followup %s", f)
             continue
         fields = contacts.get(uid) or {}
         ok, why = acmf_contact_ready(uid, fields, now, rules)

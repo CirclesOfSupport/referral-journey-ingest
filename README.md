@@ -312,8 +312,23 @@ hourly on `ACMF_WEEKDAYS` inside `ACMF_RUN_HOURS`, Arizona time):
    `ACMF_GUARD_HOURS`; no active run in a flow missing from `ACMF_INTERRUPT_RULES`; and for a
    listed flow, at least its hours since the contact's last message.
 5. Starts the offer flow (`YELLOW_FLOW`) for the picks, and the YES follow-up flow (`YES_FLOW`)
-   for an ACMF Yes `ACMF_YES_AFTER_DAYS` (5) or more days ago that has no follow-up yet, on
-   `ACMF_FOLLOWUP_WEEKDAYS` only (Mon–Fri by default; a weekend day waits for Monday).
+   for an ACMF Yes that has no follow-up yet, on `ACMF_FOLLOWUP_WEEKDAYS` only (Mon–Fri by
+   default; a weekend day waits for Monday). The follow-up asks whether ACMF reached them, so I
+   start it only once the referral actually reached ACMF, and I count the days from the Yes:
+   - **The clock starts at the Yes** — the time TextIt saved on the Yes result itself (the run's
+     `modified_on`, then `created_on`, only if that result has no time; the log says so). An
+     offer stays open for days, so counting from when the offer started would follow up a late
+     Yes too soon.
+   - **The referral must have reached ACMF.** Among the contact's runs since the offer, I look
+     for a run of the ACMF referral flow (`ACMF_FLOW`) started at or after the Yes whose
+     `acmf_submission` result is `Success` (the form answered 2xx). A run that ended `Failure`,
+     or ended before the form post (the county lookup failed), does not count. With none, there
+     is no follow-up and the decision line says "referral not confirmed".
+   - **A re-send moves the clock.** When a failed referral is fixed and sent again, the first
+     successful run counts, and the follow-up waits `ACMF_YES_AFTER_DAYS` (5) from whichever is
+     later: the Yes or that success.
+   Each Yes the run considers gets a decision line: wait (with the earliest due time), none
+   (referral not confirmed), skip (not a safe moment), or start.
 
 Every decision (who, rank, rule, action, reason) is in the response and the service log. Nothing
 is started unless `ACMF_QUEUE_LIVE=yes`; `{"dry_run": true}` always lists only. No-op unless
