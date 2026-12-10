@@ -33,7 +33,7 @@ Design notes:
 Endpoints:
   GET  /health -> {"status":"ok"}
   POST /run    -> incremental (default) or {"rebuild": true}
-  POST /run-testimonial, /run-survey, /run-acmf-survey -> one module only
+  POST /run-testimonial, /run-survey, /run-acmf-survey, /run-testimonial-v2 -> one module only
   POST /run-acmf-queue -> the ACMF offer queue (ITDO-556); {"dry_run": true} lists only
 """
 import json
@@ -870,6 +870,527 @@ def run_survey():
     if stats["survey_unmatched"]:
         log.warning("survey: %s run(s) had no matching uuid on the tab",
                     stats["survey_unmatched"])
+    return stats
+
+
+# ================================================================================
+
+
+# ========================================================= V2 TESTIMONIAL LOG
+# One row per person the V2 video-testimonial request went to, on its own tab of
+# the testimonial workbook (TESTIMONIAL_SHEET_ID): who they are, when the request
+# went, their answer, any other replies they typed, when the reminder went, and
+# their taps on the video link. A sibling of the V1 module above, not a change to
+# it: own settings, own reads, own writer, own endpoint (/run-testimonial-v2).
+# Optional: with its settings unset the pass is skipped and nothing else changes.
+#
+# THE COLUMNS ARE FIXED HERE (V2_HEADERS), in conversation order. Nothing in the
+# data adds, removes or moves a column. Only columns A-K are ever written or
+# formatted; anything typed to the right of K is left alone.
+#
+# WHOLE-TAB REWRITE. Every pass builds every row in memory and writes A1:K<n> in
+# one call with the Sheets API (the service's own account, which must be an
+# editor of the workbook), then clears what an older, longer write left below.
+# Rows are in the order the requests went out (first request time, then uuid), so
+# a person's row never moves: later sends only add rows at the bottom. Times are
+# written as date-time cells (Eastern), not text. Formats are set at every write:
+# heading row bold, wrapped and frozen; `Other replies` wraps; every cell sits at
+# the top; one width per column.
+#
+# SOURCES
+#   request runs   runs.json of TESTIMONIAL_V2_FLOW. A run counts as a request
+#                  only once it reached the answer wait (the ask went out); a
+#                  run that ended before it (no message sent) is not a row.
+#   answer         the wait's result `result`, category YES / NO / LATER / Other,
+#                  written Yes / No / Later / Other; `No answer` when none.
+#   other replies  the flow's Other branch re-asks and loops back into the same
+#                  wait, so the run keeps only the LAST answer. Earlier replies
+#                  exist only as messages: the contact's incoming messages handled
+#                  by this flow, minus the one that set each Yes / No / Later
+#                  answer. Messages are read only for people whose run passed the
+#                  re-ask (or still sits on an Other answer).
+#   reminder       runs.json of TESTIMONIAL_V2_REMINDER_FLOW that sent a message.
+#                  Replies to the reminder are not read: the reminder asks nothing.
+#   who            user type, org code and the test-account flag, from
+#                  TESTIMONIAL_V2_USERS_TABLE (one query) and, for anyone the
+#                  table lacks, TextIt's contact record. Test accounts are left out.
+#   taps           TESTIMONIAL_V2_CLICKS_TABLE rows with source
+#                  `video-testimonials` and known = TRUE, per uuid: count, first,
+#                  last (one query).
+
+TESTIMONIAL_V2_FLOW = os.environ.get("TESTIMONIAL_V2_FLOW")
+TESTIMONIAL_V2_REMINDER_FLOW = os.environ.get("TESTIMONIAL_V2_REMINDER_FLOW")
+TESTIMONIAL_V2_TAB = os.environ.get("TESTIMONIAL_V2_TAB")
+TESTIMONIAL_V2_CLICKS_TABLE = os.environ.get("TESTIMONIAL_V2_CLICKS_TABLE")  # project.dataset.table
+TESTIMONIAL_V2_USERS_TABLE = os.environ.get("TESTIMONIAL_V2_USERS_TABLE")    # optional
+V2_LINK_SOURCE = "video-testimonials"
+V2_RESULT_KEY = "result"
+V2_CONTACT_CAP = 30        # TextIt contact reads per pass for people the users table lacks
+V2_CONTACT_PACE_SEC = 1.5  # TextIt's 2,500 requests an hour
+
+V2_HEADERS = [
+    "UUID",
+    "User type",
+    "Org code",
+    "Request sent (ET)",
+    "Answer",
+    "Answered (ET)",
+    "Other replies",
+    "Reminder sent (ET)",
+    "Link taps",
+    "First tap (ET)",
+    "Last tap (ET)",
+]
+V2_TIME_COLS = (3, 5, 7, 9, 10)  # 0-based: the (ET) columns
+V2_WRAP_COL = 6                  # Other replies
+V2_WIDTHS = [270, 140, 140, 150, 100, 150, 260, 150, 100, 150, 150]
+V2_TIME_PATTERN = "m/d/yyyy h:mm AM/PM"
+V2_ANSWERS = {"yes": "Yes", "no": "No", "later": "Later", "other": "Other"}
+V2_NO_ANSWER = "No answer"
+V2_JOIN = " | "
+
+_SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
+_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+
+
+class V2SheetError(RuntimeError):
+    """The Sheets API refused the write; the message says what to check."""
+
+
+def _v2_configured():
+    return bool(TESTIMONIAL_V2_FLOW and TESTIMONIAL_V2_TAB and TESTIMONIAL_SHEET_ID
+                and TESTIMONIAL_V2_CLICKS_TABLE)
+
+
+# ---------------------------------------------------------------- flow shape
+def v2_flow_shape(definition, result_key=V2_RESULT_KEY):
+    """Node roles read from the live definition (no node uuid in code):
+      waits   - routers that wait for a message and save `result_key`
+      reasks  - message nodes on a wait's Other branch that lead back into it
+      sends   - every node that sends a message"""
+    nodes = {n["uuid"]: n for n in definition.get("nodes", [])}
+    waits, reasks, sends = set(), set(), set()
+    for uid, n in nodes.items():
+        if any(a.get("type") == "send_msg" for a in n.get("actions", [])):
+            sends.add(uid)
+        r = n.get("router") or {}
+        if r.get("wait") and _result_key(r.get("result_name")) == result_key:
+            waits.add(uid)
+    for w in waits:
+        r = nodes[w]["router"]
+        exits = {e["uuid"]: e.get("destination_uuid") for e in nodes[w].get("exits", [])}
+        for c in r.get("categories", []):
+            if (c.get("name") or "").strip().lower() != "other":
+                continue
+            dest = exits.get(c.get("exit_uuid"))
+            if dest in sends and any(e.get("destination_uuid") == w
+                                     for e in nodes[dest].get("exits", [])):
+                reasks.add(dest)
+    return {"waits": waits, "reasks": reasks, "sends": sends}
+
+
+def _path_nodes(run):
+    return {(step or {}).get("node") for step in (run.get("path") or [])}
+
+
+def v2_answer(run):
+    """(answer, time, value) of a run's result; ('', '', '') when it has none."""
+    res = (run.get("values") or {}).get(V2_RESULT_KEY) or {}
+    cat = (res.get("category") or "").strip()
+    if not cat or cat.lower() == "no response":
+        return "", "", ""
+    return V2_ANSWERS.get(cat.lower(), cat), res.get("time") or "", res.get("value") or ""
+
+
+# ---------------------------------------------------------------- the rows
+def _earliest(isos):
+    got = [(d, s) for s in isos for d in [_parse_iso(s)] if d]
+    return min(got)[1] if got else ""
+
+
+def v2_other_replies(runs, messages, request_flow):
+    """The person's incoming messages handled by the request flow, oldest first,
+    without the message that set each Yes / No / Later answer (the last incoming
+    message at or before that answer's time, inside that run). Repeats in a row
+    are written once."""
+    incoming = []
+    for m in messages:
+        if (m.get("direction") or "").lower() not in ("in", "incoming"):
+            continue
+        if ((m.get("flow") or {}).get("uuid")) != request_flow:
+            continue
+        t = (m.get("text") or "").strip()
+        d = _parse_iso(m.get("created_on"))
+        if t and d:
+            incoming.append((d, m.get("uuid") or id(m), t))
+    incoming.sort(key=lambda x: (x[0], str(x[1])))
+    drop = set()
+    for run in runs:
+        answer, when, _ = v2_answer(run)
+        if not answer or answer == "Other":
+            continue
+        start, at = _parse_iso(run.get("created_on")), _parse_iso(when)
+        if not (start and at):
+            continue
+        setter = [i for i in incoming if start <= i[0] <= at]
+        if setter:
+            drop.add(setter[-1][1])
+    out = []
+    for _, mid, t in incoming:
+        if mid in drop:
+            continue
+        if not out or out[-1] != t:
+            out.append(t)
+    return V2_JOIN.join(out)
+
+
+def v2_needs_messages(runs, shape):
+    """Only a person whose run passed the re-ask, or still sits on an Other
+    answer, has replies other than the answer."""
+    for run in runs:
+        if _path_nodes(run) & shape["reasks"]:
+            return True
+        if v2_answer(run)[0] == "Other":
+            return True
+    return False
+
+
+def v2_row(uuid, runs, reminder_runs, who, taps, messages, request_flow):
+    """One person's row, as the dict the tab is written from. `runs` are the
+    person's request runs (already filtered to ones that asked); `who` is
+    (user type, org code); `taps` is (count, first iso, last iso) or None."""
+    answered = [(d, run) for run in runs
+                for ans, when, _ in [v2_answer(run)] if ans
+                for d in [_parse_iso(when)] if d]
+    if answered:
+        _, best = max(answered, key=lambda x: (x[0], x[1].get("created_on") or ""))
+        answer, answered_at, _ = v2_answer(best)
+    else:
+        answer, answered_at = V2_NO_ANSWER, ""
+    count, first, last = taps or (0, "", "")
+    return {
+        "UUID": uuid,
+        "User type": (who or ("", ""))[0],
+        "Org code": (who or ("", ""))[1],
+        "Request sent (ET)": _earliest([r.get("created_on") for r in runs]),
+        "Answer": answer,
+        "Answered (ET)": answered_at,
+        "Other replies": v2_other_replies(runs, messages or [], request_flow),
+        "Reminder sent (ET)": _earliest([r.get("created_on") for r in reminder_runs]),
+        "Link taps": int(count or 0),
+        "First tap (ET)": first or "",
+        "Last tap (ET)": last or "",
+    }
+
+
+def v2_group(runs, shape):
+    """{uuid: [request runs that reached the answer wait]}."""
+    out = {}
+    for run in runs:
+        uuid = (run.get("contact") or {}).get("uuid")
+        if not uuid or not (_path_nodes(run) & shape["waits"]):
+            continue
+        out.setdefault(uuid, []).append(run)
+    return out
+
+
+def v2_reminders(runs, shape):
+    """{uuid: [reminder runs that sent a message]}."""
+    out = {}
+    for run in runs:
+        uuid = (run.get("contact") or {}).get("uuid")
+        if uuid and _path_nodes(run) & shape["sends"]:
+            out.setdefault(uuid, []).append(run)
+    return out
+
+
+def v2_order(rows):
+    """First request time, then uuid: a row never moves when later sends add rows."""
+    return sorted(rows, key=lambda r: (_parse_iso(r["Request sent (ET)"])
+                                       or datetime.max.replace(tzinfo=timezone.utc),
+                                       r["UUID"]))
+
+
+# ---------------------------------------------------------------- who and taps
+def _bq_project(table):
+    return (table or "").split(".")[0]
+
+
+def v2_who_from_table(uuids):
+    """{uuid: (user type, org code, testaccount)} from the users table, one query.
+    The table can hold a uuid twice; the first non-empty value of each is kept."""
+    if not (TESTIMONIAL_V2_USERS_TABLE and uuids):
+        return {}
+    sql = (f"SELECT uuid,"
+           f" ARRAY_AGG(NULLIF(TRIM(CAST(userType AS STRING)), '') IGNORE NULLS LIMIT 1)[SAFE_OFFSET(0)],"
+           f" ARRAY_AGG(NULLIF(TRIM(CAST(orgCode AS STRING)), '') IGNORE NULLS LIMIT 1)[SAFE_OFFSET(0)],"
+           f" ARRAY_AGG(NULLIF(TRIM(CAST(testaccount AS STRING)), '') IGNORE NULLS LIMIT 1)[SAFE_OFFSET(0)]"
+           f" FROM `{TESTIMONIAL_V2_USERS_TABLE}`"
+           f" WHERE uuid IN UNNEST(SPLIT(@uuids, ',')) GROUP BY uuid")
+    res = _bq(sql, {"uuids": ",".join(sorted(uuids))},
+              project=_bq_project(TESTIMONIAL_V2_USERS_TABLE))
+    return {r[0]: (r[1] or "", r[2] or "", r[3] or "") for r in res["rows"] if r and r[0]}
+
+
+def v2_who_from_textit(uuid):
+    data = _textit_get(f"{TEXTIT_BASE}/contacts.json", params={"uuid": uuid})
+    for c in data.get("results", []):
+        if c.get("uuid") == uuid:
+            f = c.get("fields") or {}
+            return (str(f.get("usertype") or "").strip(), str(f.get("orgcode") or "").strip(),
+                    str(f.get("testaccount") or "").strip())
+    return None
+
+
+def v2_who(uuids, sleep=time.sleep):
+    """Users table first; TextIt's contact record for anyone it lacks (capped).
+    Returns ({uuid: (type, org, testaccount)}, notes)."""
+    notes = []
+    people = {}
+    try:
+        people = v2_who_from_table(uuids)
+    except Exception as e:  # the table is a shortcut, TextIt still answers
+        log.warning("v2 testimonial: users table read failed: %s", e)
+        notes.append("users table not read")
+    missing = [u for u in sorted(uuids) if u not in people]
+    for i, u in enumerate(missing[:V2_CONTACT_CAP]):
+        if i:
+            sleep(V2_CONTACT_PACE_SEC)
+        got = v2_who_from_textit(u)
+        if got:
+            people[u] = got
+    if len(missing) > V2_CONTACT_CAP:
+        notes.append(f"{len(missing) - V2_CONTACT_CAP} people not looked up in TextIt this pass")
+    return people, notes
+
+
+def v2_taps():
+    """{uuid: (count, first iso, last iso)} of known taps on the video link."""
+    sql = (f"SELECT uuid, COUNT(*),"
+           f" FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MIN(clicked_at), 'UTC'),"
+           f" FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', MAX(clicked_at), 'UTC')"
+           f" FROM `{TESTIMONIAL_V2_CLICKS_TABLE}`"
+           f" WHERE source = @source AND known = TRUE AND uuid IS NOT NULL GROUP BY uuid")
+    res = _bq(sql, {"source": V2_LINK_SOURCE}, project=_bq_project(TESTIMONIAL_V2_CLICKS_TABLE))
+    return {r[0]: (int(r[1] or 0), r[2] or "", r[3] or "") for r in res["rows"] if r and r[0]}
+
+
+def _is_test(flag):
+    return str(flag or "").strip().lower() == "yes"
+
+
+# ---------------------------------------------------------------- build
+def build_v2_rows(sleep=time.sleep):
+    """Every row of the tab, in order, and the pass's counts."""
+    shape = v2_flow_shape(fetch_flow_definition(TESTIMONIAL_V2_FLOW))
+    if not shape["waits"]:
+        raise RuntimeError(f"no wait saving `{V2_RESULT_KEY}` in flow {TESTIMONIAL_V2_FLOW}")
+    people_runs = v2_group(list(iter_runs(TESTIMONIAL_V2_FLOW)), shape)
+    reminders = {}
+    if TESTIMONIAL_V2_REMINDER_FLOW:
+        rshape = v2_flow_shape(fetch_flow_definition(TESTIMONIAL_V2_REMINDER_FLOW))
+        reminders = v2_reminders(list(iter_runs(TESTIMONIAL_V2_REMINDER_FLOW)), rshape)
+    who, notes = v2_who(set(people_runs), sleep=sleep)
+    taps = v2_taps()
+    rows, tests, no_who = [], 0, 0
+    for uuid, runs in people_runs.items():
+        w = who.get(uuid)
+        if w and _is_test(w[2]):
+            tests += 1
+            continue
+        if not w or not (w[0] and w[1]):
+            no_who += 1
+        msgs = []
+        if v2_needs_messages(runs, shape):
+            start = _parse_iso(_earliest([r.get("created_on") for r in runs]))
+            after = (start - timedelta(minutes=1)).isoformat() if start else None
+            params = {"contact": uuid}
+            if after:
+                params["after"] = after
+            msgs = list(_iter_pages("messages.json", params))
+        rows.append(v2_row(uuid, runs, reminders.get(uuid, []), w[:2] if w else None,
+                           taps.get(uuid), msgs, TESTIMONIAL_V2_FLOW))
+    rows = v2_order(rows)
+    stats = {
+        "testimonial_v2_rows": len(rows),
+        "testimonial_v2_answered": sum(1 for r in rows if r["Answer"] != V2_NO_ANSWER),
+        "testimonial_v2_reminded": sum(1 for r in rows if r["Reminder sent (ET)"]),
+        "testimonial_v2_tapped": sum(1 for r in rows if r["Link taps"]),
+        "testimonial_v2_test_left_out": tests,
+        "testimonial_v2_no_type_or_org": no_who,
+    }
+    if notes:
+        stats["testimonial_v2_notes"] = "; ".join(notes)
+    return rows, stats
+
+
+# ---------------------------------------------------------------- cells
+_SERIAL_EPOCH = datetime(1899, 12, 30)
+
+
+def v2_serial(iso_utc):
+    """UTC ISO -> a Sheets date-time number in Eastern wall time ('' stays '')."""
+    dt = _parse_iso(iso_utc)
+    if not dt:
+        return ""
+    local = dt.astimezone(_ET).replace(tzinfo=None)
+    return round((local - _SERIAL_EPOCH).total_seconds() / 86400.0, 8)
+
+
+def v2_cells(row):
+    out = []
+    for i, h in enumerate(V2_HEADERS):
+        v = row.get(h, "")
+        out.append(v2_serial(v) if i in V2_TIME_COLS else v)
+    return out
+
+
+def v2_display(row):
+    """The row as a reader sees it (dry runs and logs)."""
+    out = {}
+    for i, h in enumerate(V2_HEADERS):
+        v = row.get(h, "")
+        if i in V2_TIME_COLS and v:
+            dt = _parse_iso(v).astimezone(_ET)
+            v = f"{dt.month}/{dt.day}/{dt.year} {dt.strftime('%I:%M %p').lstrip('0')}"
+        out[h] = v
+    return out
+
+
+# ---------------------------------------------------------------- the writer
+def _sheets_token():
+    tok = requests.get(_METADATA_TOKEN, params={"scopes": _SHEETS_SCOPE},
+                       headers={"Metadata-Flavor": "Google"}, timeout=10)
+    tok.raise_for_status()
+    return tok.json()["access_token"]
+
+
+def _a1_tab(title):
+    return "'" + title.replace("'", "''") + "'"
+
+
+def v2_format_requests(sheet_id, grid_rows):
+    """Formats of columns A-K only (every grid row), set at every write."""
+    n = len(V2_HEADERS)
+
+    def cells(c1, c2, r1=0, r2=None):
+        return {"sheetId": sheet_id, "startRowIndex": r1,
+                "endRowIndex": grid_rows if r2 is None else r2,
+                "startColumnIndex": c1, "endColumnIndex": c2}
+
+    def fmt(rng, field, value):
+        return {"repeatCell": {"range": rng, "cell": {"userEnteredFormat": value},
+                               "fields": f"userEnteredFormat.{field}"}}
+
+    out = [
+        {"updateSheetProperties": {"properties": {"sheetId": sheet_id,
+                                                  "gridProperties": {"frozenRowCount": 1}},
+                                   "fields": "gridProperties.frozenRowCount"}},
+        fmt(cells(0, n, 1), "wrapStrategy", {"wrapStrategy": "CLIP"}),
+        fmt(cells(V2_WRAP_COL, V2_WRAP_COL + 1, 1), "wrapStrategy", {"wrapStrategy": "WRAP"}),
+        fmt(cells(0, n, 0, 1), "wrapStrategy", {"wrapStrategy": "WRAP"}),
+        fmt(cells(0, n, 0, 1), "textFormat.bold", {"textFormat": {"bold": True}}),
+        fmt(cells(0, n), "verticalAlignment", {"verticalAlignment": "TOP"}),
+    ]
+    for c in V2_TIME_COLS:
+        out.append(fmt(cells(c, c + 1, 1), "numberFormat",
+                       {"numberFormat": {"type": "DATE_TIME", "pattern": V2_TIME_PATTERN}}))
+    for c, px in enumerate(V2_WIDTHS):
+        out.append({"updateDimensionProperties": {
+            "range": {"sheetId": sheet_id, "dimension": "COLUMNS",
+                      "startIndex": c, "endIndex": c + 1},
+            "properties": {"pixelSize": px}, "fields": "pixelSize"}})
+    return out
+
+
+class V2Sheet:
+    """The Sheets API calls of one whole-tab write (one workbook, the service's account)."""
+
+    def __init__(self, spreadsheet_id, token=None, session=requests):
+        self.sid = spreadsheet_id
+        self.http = session
+        self.token = token
+
+    def _call(self, method, url, **kw):
+        if self.token is None:
+            self.token = _sheets_token()
+        r = self.http.request(method, url, headers={"Authorization": f"Bearer {self.token}"},
+                              timeout=90, **kw)
+        if r.status_code in (401, 403, 404):
+            raise V2SheetError(
+                f"Sheets API {r.status_code} on the testimonial workbook: the service's "
+                f"account must be an editor of it ({r.text[:300]})")
+        r.raise_for_status()
+        return r.json() if r.content else {}
+
+    def tabs(self):
+        meta = self._call("GET", f"{_SHEETS}/{self.sid}",
+                          params={"fields": "sheets(properties(sheetId,title,gridProperties))"})
+        return {s["properties"]["title"]: s["properties"] for s in meta.get("sheets", [])}
+
+    def batch(self, reqs):
+        return self._call("POST", f"{_SHEETS}/{self.sid}:batchUpdate", json={"requests": reqs})
+
+    def put(self, rng, values):
+        return self._call("PUT", f"{_SHEETS}/{self.sid}/values/{requests.utils.quote(rng)}",
+                          params={"valueInputOption": "RAW"},
+                          json={"range": rng, "majorDimension": "ROWS", "values": values})
+
+    def clear(self, rng):
+        return self._call("POST", f"{_SHEETS}/{self.sid}/values/{requests.utils.quote(rng)}:clear",
+                          json={})
+
+
+def write_v2_tab(sheet, title, rows):
+    """Write the tab whole (A1:K), its formats, and clear A:K below the last row.
+    Creates the tab when it does not exist; never touches another tab or a column
+    past K."""
+    n_cols = len(V2_HEADERS)
+    values = [list(V2_HEADERS)] + [v2_cells(r) for r in rows]
+    n_rows = len(values)
+    tabs = sheet.tabs()
+    reqs = []
+    if title not in tabs:
+        grid_rows, grid_cols = n_rows + 100, n_cols
+        reply = sheet.batch([{"addSheet": {"properties": {
+            "title": title,
+            "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols,
+                               "frozenRowCount": 1}}}}])
+        sheet_id = reply["replies"][0]["addSheet"]["properties"]["sheetId"]
+        created = True
+    else:
+        props = tabs[title]
+        sheet_id = props["sheetId"]
+        grid = props.get("gridProperties", {})
+        have_rows, have_cols = grid.get("rowCount", 0), grid.get("columnCount", 0)
+        grid_rows, grid_cols = max(have_rows, n_rows + 100), max(have_cols, n_cols)
+        if (grid_rows, grid_cols) != (have_rows, have_cols):
+            reqs.append({"updateSheetProperties": {
+                "properties": {"sheetId": sheet_id,
+                               "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols}},
+                "fields": "gridProperties.rowCount,gridProperties.columnCount"}})
+        created = False
+    reqs += v2_format_requests(sheet_id, grid_rows)
+    sheet.batch(reqs)
+    tab = _a1_tab(title)
+    sheet.put(f"{tab}!A1:K{n_rows}", values)
+    if grid_rows > n_rows:
+        sheet.clear(f"{tab}!A{n_rows + 1}:K{grid_rows}")
+    return {"created": created, "rows": n_rows - 1}
+
+
+def run_testimonial_v2(dry_run=False, sheet=None, sleep=time.sleep):
+    """Build the V2 log and write it whole. {} when not configured, so /run is
+    unchanged where this is not deployed. dry_run: rows returned, no sheet call."""
+    if not _v2_configured():
+        return {}
+    rows, stats = build_v2_rows(sleep=sleep)
+    if dry_run:
+        stats["testimonial_v2_preview"] = [v2_display(r) for r in rows]
+        return stats
+    sheet = sheet or V2Sheet(TESTIMONIAL_SHEET_ID)
+    res = write_v2_tab(sheet, TESTIMONIAL_V2_TAB, rows)
+    stats["testimonial_v2_tab_created"] = res["created"]
     return stats
 
 
@@ -1817,14 +2338,15 @@ _METADATA_TOKEN = ("http://metadata.google.internal/computeMetadata/v1/instance/
                    "service-accounts/default/token")
 
 
-def _bq(sql, params=None):
+def _bq(sql, params=None, project=None):
     """One standard-SQL statement through the BigQuery REST API, as the service's own account.
     params: {name: value} (all STRING). Returns {"rows": [[str|None, ...]], "affected": int}.
+    project: where the job runs (default: the ACMF offer record's project).
     Raises on any error, so a failed read or write fails the run rather than guessing."""
     tok = requests.get(_METADATA_TOKEN, headers={"Metadata-Flavor": "Google"}, timeout=10)
     tok.raise_for_status()
     hdr = {"Authorization": f"Bearer {tok.json()['access_token']}"}
-    base = f"https://bigquery.googleapis.com/bigquery/v2/projects/{ACMF_OFFER_TABLE.split('.')[0]}"
+    base = f"https://bigquery.googleapis.com/bigquery/v2/projects/{project or ACMF_OFFER_TABLE.split('.')[0]}"
     body = {"query": sql, "useLegacySql": False, "timeoutMs": 60000, "maxResults": 10000}
     if params:
         body["parameterMode"] = "NAMED"
@@ -2327,6 +2849,10 @@ def run_ingest(rebuild=False):
     #    step fails visibly instead of writing a partial log.
     stats.update(run_acmf_survey())
 
+    # 8) V2 testimonial log — its own tab of the testimonial workbook, written
+    #    whole; no-op unless configured. Also called hourly on /run-testimonial-v2.
+    stats.update(run_testimonial_v2())
+
     return stats
 
 
@@ -2391,6 +2917,29 @@ def run_acmf_survey_endpoint():
         return jsonify({"status": "error", "error": str(e), "started": started}), 409
     except Exception as e:
         log.exception("acmf survey ingest failed")
+        return jsonify({"status": "error", "error": str(e), "started": started}), 500
+    return jsonify({"status": "ok", "started": started, **stats})
+
+
+@app.route("/run-testimonial-v2", methods=["POST"])
+def run_testimonial_v2_endpoint():
+    """V2 testimonial log only — nothing else touched. Body {"dry_run": true}
+    builds and returns the rows without any sheet call."""
+    started = datetime.now(timezone.utc).isoformat()
+    if not _v2_configured():
+        return jsonify({"status": "error",
+                        "error": "TESTIMONIAL_V2_FLOW / TESTIMONIAL_V2_TAB / "
+                                 "TESTIMONIAL_V2_CLICKS_TABLE / TESTIMONIAL_SHEET_ID "
+                                 "not configured",
+                        "started": started}), 400
+    body = request.get_json(silent=True) or {}
+    try:
+        stats = run_testimonial_v2(dry_run=bool(body.get("dry_run")))
+    except V2SheetError as e:
+        log.error("v2 testimonial: %s", e)
+        return jsonify({"status": "error", "error": str(e), "started": started}), 403
+    except Exception as e:
+        log.exception("v2 testimonial log failed")
         return jsonify({"status": "error", "error": str(e), "started": started}), 500
     return jsonify({"status": "ok", "started": started, **stats})
 

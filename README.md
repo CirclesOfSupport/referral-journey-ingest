@@ -156,6 +156,48 @@ the free-text catcher and terminates, with no path back to the router.
 digit can misroute (a complaint containing "2" lands in the option-2 bucket). Kept
 deliberately for a small run; revisit for larger campaigns.
 
+## V2 testimonial log (its own tab, written whole)
+
+The second round of video-testimonial requests is logged on its own tab of the testimonial
+workbook, one row per person the request went to, by a module beside the first round's (it
+does not change the first round's log). Every pass reads everything again and writes the tab
+whole, so a late answer, a reminder or a new tap shows up at the next pass.
+
+Columns, fixed in the code in this order (nothing in the data adds, removes or moves one):
+
+| Column | Source |
+|---|---|
+| `UUID` | the request run's contact |
+| `User type`, `Org code` | the contact's `usertype` and `orgcode`, as stored (users table first, the TextIt contact record for anyone it lacks) |
+| `Request sent (ET)` | the request run's `created_on`; for a person sent the request twice, the earliest |
+| `Answer` | the run's `result` category: `Yes`, `No`, `Later` or `Other`; `No answer` when none. Two runs: the latest answer |
+| `Answered (ET)` | that answer's own `time`; blank when `No answer` |
+| `Other replies` | the person's other incoming messages handled by the request flow, oldest first, joined with ` \| ` |
+| `Reminder sent (ET)` | the reminder flow's run that sent a message |
+| `Link taps`, `First tap (ET)`, `Last tap (ET)` | known taps on the video link (`source = video-testimonials`): count, first, last |
+
+- A run counts as a request once it reached the answer wait (the question went out). Test
+  accounts (`testaccount` = yes) are left out.
+- The request flow's Other branch asks again and loops back into the same wait, so a run keeps
+  only its last answer; the earlier replies come from the contact's messages. The message that
+  set each Yes / No / Later answer is the last incoming one at or before that answer's time, and
+  is left out of `Other replies`. Messages are read only for people whose run went through the
+  re-ask. Replies to the reminder are not read: the reminder asks nothing.
+- Rows are in the order the requests went out, so a row never moves; a later send adds rows at
+  the bottom. Times are Eastern date-time cells (`m/d/yyyy h:mm AM/PM`).
+- Each pass writes `A1:K`, clears `A:K` below the last row, and sets the formats of `A:K`: the
+  heading row bold, wrapped and frozen; `Other replies` wrapped; every cell at the top; one width
+  per column. Nothing to the right of `K`, and no other tab, is touched. The tab is created if it
+  is missing.
+- Writes go through the Sheets API as the service's own account, which must be an editor of the
+  workbook (a refusal returns 403 naming that). BigQuery is read the same way.
+
+`POST /run-testimonial-v2` runs this pass alone (an hourly schedule calls it); `{"dry_run": true}`
+returns the rows as they would read, with no sheet call. It also runs at the end of `/run`.
+Returns `testimonial_v2_rows`, `_answered`, `_reminded`, `_tapped`, `_test_left_out`,
+`_no_type_or_org` (and `_notes` when the users table could not be read or not everyone was looked
+up), or 400 when its settings are unset.
+
 ## ACMF follow-up survey answer log (its own tab)
 
 Two follow-up survey flows ask veterans referred to ACMF what happened next: a
@@ -235,6 +277,8 @@ POST /run     -> full rebuild:  body {"rebuild": true}   (ignores watermarks, re
 
 `POST /run-acmf-survey` — the ACMF survey answer log only; `{"dry_run": true}` returns rows without writing.
 
+`POST /run-testimonial-v2` — the V2 testimonial log only; `{"dry_run": true}` returns rows without writing.
+
 `POST /run-testimonial` — the testimonial log only (referral funnel untouched); returns `{"status","testimonial_rows","testimonial_inserted","testimonial_updated"}`, or 400 if the testimonial vars are unset.
 
 ## Config — Cloud Run CONSOLE env vars (NOT cloudbuild.yaml)
@@ -266,6 +310,16 @@ Follow-up survey module (optional — unset = survey pass skipped):
 
 - `SURVEY_YES_FLOW` — "…Video Testimonial Request - YES" flow UUID
 - `SURVEY_NONR_FLOW` — "…Video Testimonial Request - NO and NR" flow UUID
+
+V2 testimonial log (optional — unset = the pass is skipped). It uses `TESTIMONIAL_SHEET_ID`
+for the workbook, and the service's account must be an editor of that workbook:
+
+- `TESTIMONIAL_V2_FLOW` — the V2 request flow UUID
+- `TESTIMONIAL_V2_REMINDER_FLOW` — the V2 reminder flow UUID (unset = the reminder column stays blank)
+- `TESTIMONIAL_V2_TAB` — the tab name
+- `TESTIMONIAL_V2_CLICKS_TABLE` — the link taps table, `project.dataset.table`
+- `TESTIMONIAL_V2_USERS_TABLE` — the users table, `project.dataset.table` (unset = TextIt contact
+  records only, up to 30 a pass)
 
 ACMF survey answer log (optional — unset = the pass is skipped). Create the tab with its
 14 headers in row 1 before setting these:
