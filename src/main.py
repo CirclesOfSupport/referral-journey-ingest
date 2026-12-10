@@ -888,14 +888,17 @@ def run_survey():
 # data adds, removes or moves a column. Only columns A-K are ever written or
 # formatted; anything typed to the right of K is left alone.
 #
-# WHOLE-TAB REWRITE. Every pass builds every row in memory and writes A1:K<n> in
-# one call with the Sheets API (the service's own account, which must be an
-# editor of the workbook), then clears what an older, longer write left below.
-# Rows are in the order the requests went out (first request time, then uuid), so
-# a person's row never moves: later sends only add rows at the bottom. Times are
-# written as date-time cells (Eastern), not text. Formats are set at every write:
-# heading row bold, wrapped and frozen; `Other replies` wraps; every cell sits at
-# the top; one width per column.
+# ROWS ONCE WRITTEN STAY. TextIt moves runs and messages older than 90 days into
+# archives, out of its API. Every pass reads the tab first (the Sheets API, as the
+# service's own account, which must be an editor of the workbook): a person TextIt
+# still returns is rebuilt in their row; a person it no longer returns keeps the row
+# exactly as it stands, only the taps refreshed. New people go after the last person,
+# in the order their requests went out, so no row ever moves; rows typed by hand where
+# they would go are pushed down by inserted rows, unchanged. Only the template's
+# sample row is ever cleared. Times are written as date-time cells (Eastern), not
+# text. Formats are set at every write over the heading and the people: heading row
+# bold, wrapped and frozen; `Other replies` wraps; every cell sits at the top; one
+# width per column.
 #
 # SOURCES
 #   request runs   runs.json of TESTIMONIAL_V2_FLOW. A run counts as a request
@@ -1181,7 +1184,13 @@ def _is_test(flag):
 
 # ---------------------------------------------------------------- build
 def build_v2_rows(sleep=time.sleep):
-    """Every row of the tab, in order, and the pass's counts."""
+    """Every row TextIt still returns, in order, and the pass's counts."""
+    rows, stats, _ = build_v2(sleep=sleep)
+    return rows, stats
+
+
+def build_v2(sleep=time.sleep):
+    """(rows TextIt still returns, in order; the pass's counts; every known tap by uuid)."""
     shape = v2_flow_shape(fetch_flow_definition(TESTIMONIAL_V2_FLOW))
     if not shape["waits"]:
         raise RuntimeError(f"no wait saving `{V2_RESULT_KEY}` in flow {TESTIMONIAL_V2_FLOW}")
@@ -1221,7 +1230,7 @@ def build_v2_rows(sleep=time.sleep):
     }
     if notes:
         stats["testimonial_v2_notes"] = "; ".join(notes)
-    return rows, stats
+    return rows, stats, taps
 
 
 # ---------------------------------------------------------------- cells
@@ -1269,30 +1278,36 @@ def _a1_tab(title):
     return "'" + title.replace("'", "''") + "'"
 
 
-def v2_format_requests(sheet_id, grid_rows):
-    """Formats of columns A-K only (every grid row), set at every write."""
+def v2_format_requests(sheet_id, rows_end):
+    """Formats of columns A-K only, rows 1 to `rows_end` (the heading row and the
+    people; nothing below the last person), set at every write."""
     n = len(V2_HEADERS)
+    rows_end = max(rows_end, 1)
 
     def cells(c1, c2, r1=0, r2=None):
         return {"sheetId": sheet_id, "startRowIndex": r1,
-                "endRowIndex": grid_rows if r2 is None else r2,
+                "endRowIndex": rows_end if r2 is None else r2,
                 "startColumnIndex": c1, "endColumnIndex": c2}
 
     def fmt(rng, field, value):
         return {"repeatCell": {"range": rng, "cell": {"userEnteredFormat": value},
                                "fields": f"userEnteredFormat.{field}"}}
 
+    body = rows_end > 1
     out = [
         {"updateSheetProperties": {"properties": {"sheetId": sheet_id,
                                                   "gridProperties": {"frozenRowCount": 1}},
                                    "fields": "gridProperties.frozenRowCount"}},
-        fmt(cells(0, n, 1), "wrapStrategy", {"wrapStrategy": "CLIP"}),
-        fmt(cells(V2_WRAP_COL, V2_WRAP_COL + 1, 1), "wrapStrategy", {"wrapStrategy": "WRAP"}),
+    ]
+    if body:
+        out += [fmt(cells(0, n, 1), "wrapStrategy", {"wrapStrategy": "CLIP"}),
+                fmt(cells(V2_WRAP_COL, V2_WRAP_COL + 1, 1), "wrapStrategy", {"wrapStrategy": "WRAP"})]
+    out += [
         fmt(cells(0, n, 0, 1), "wrapStrategy", {"wrapStrategy": "WRAP"}),
         fmt(cells(0, n, 0, 1), "textFormat.bold", {"textFormat": {"bold": True}}),
         fmt(cells(0, n), "verticalAlignment", {"verticalAlignment": "TOP"}),
     ]
-    for c in V2_TIME_COLS:
+    for c in (V2_TIME_COLS if body else ()):
         out.append(fmt(cells(c, c + 1, 1), "numberFormat",
                        {"numberFormat": {"type": "DATE_TIME", "pattern": V2_TIME_PATTERN}}))
     for c, px in enumerate(V2_WIDTHS):
@@ -1340,57 +1355,183 @@ class V2Sheet:
         return self._call("POST", f"{_SHEETS}/{self.sid}/values/{requests.utils.quote(rng)}:clear",
                           json={})
 
+    def get(self, rng):
+        """Cell values as stored: numbers as numbers, date-times as serial numbers."""
+        res = self._call("GET", f"{_SHEETS}/{self.sid}/values/{requests.utils.quote(rng)}",
+                         params={"valueRenderOption": "UNFORMATTED_VALUE",
+                                 "dateTimeRenderOption": "SERIAL_NUMBER",
+                                 "majorDimension": "ROWS"})
+        return res.get("values") or []
 
-def write_v2_tab(sheet, title, rows):
-    """Write the tab whole (A1:K), its formats, and clear A:K below the last row.
-    Creates the tab when it does not exist; never touches another tab or a column
-    past K."""
+    def put_many(self, data):
+        """[(range, values)] in one call, RAW."""
+        return self._call("POST", f"{_SHEETS}/{self.sid}/values:batchUpdate",
+                          json={"valueInputOption": "RAW",
+                                "data": [{"range": r, "majorDimension": "ROWS", "values": v}
+                                         for r, v in data]})
+
+
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+V2_SAMPLE_PREFIX = "SAMPLE ROW"
+V2_TAP_COLS = (8, 9, 10)  # Link taps, First tap, Last tap
+
+
+def _v2_kind(cells):
+    """person / sample / blank / other (a row typed by hand) of one tab row."""
+    first = str(cells[0]).strip() if cells else ""
+    if _UUID_RE.match(first):
+        return "person"
+    if first.upper().startswith(V2_SAMPLE_PREFIX):
+        return "sample"
+    if not any(str(c).strip() for c in (cells or [])):
+        return "blank"
+    return "other"
+
+
+def v2_plan(existing, rows, taps):
+    """What one pass writes, given the tab's rows 2 onward as they stand (`existing`,
+    A:K), the people TextIt still returns (`rows`, in order) and every known tap.
+
+    A row once written stays: a person on the tab is rebuilt from live data when
+    TextIt still returns them, and otherwise keeps the row exactly as it stands
+    (only its taps refreshed, when the taps table has them). Rows are never moved:
+    new people go after the last person on the tab; when rows typed by hand sit
+    where they would go, that many rows are inserted first so the typed rows move
+    down untouched. The framework's sample row is cleared. Nothing else is cleared.
+
+    Returns {"insert": (row, count) or None, "writes": [(row, first col, cells)],
+    "clears": [row], "people_end": last person row, counts}."""
+    live = {r["UUID"]: r for r in rows}
+    kinds = [_v2_kind(c) for c in existing]
+    person_rows = [i + 2 for i, k in enumerate(kinds) if k == "person"]
+    on_tab = {str(existing[r - 2][0]).strip() for r in person_rows}
+    last = max(person_rows) if person_rows else 1
+    new = [r for r in rows if r["UUID"] not in on_tab]
+    start, k = last + 1, len(new)
+
+    def kind_at(row):
+        i = row - 2
+        return kinds[i] if 0 <= i < len(kinds) else "blank"
+
+    insert = None
+    if k and any(kind_at(r) == "other" for r in range(start, start + k)):
+        insert = (start, k)
+
+    writes, kept, rebuilt, taps_refreshed = [], 0, 0, 0
+    for r in person_rows:
+        uuid = str(existing[r - 2][0]).strip()
+        if uuid in live:
+            writes.append((r, 0, v2_cells(live[uuid])))
+            rebuilt += 1
+        else:
+            kept += 1
+            if uuid in taps:
+                count, first, latest = taps[uuid]
+                writes.append((r, V2_TAP_COLS[0], [int(count or 0), v2_serial(first), v2_serial(latest)]))
+                taps_refreshed += 1
+    for j, row in enumerate(new):
+        writes.append((start + j, 0, v2_cells(row)))
+    shift = insert[1] if insert else 0
+    written_new = set(range(start, start + k))
+    clears = []
+    for i, kind in enumerate(kinds):
+        if kind != "sample":
+            continue
+        r = i + 2
+        r2 = r + shift if r >= start else r
+        if r2 not in written_new:
+            clears.append(r2)
+    people_end = start + k - 1 if k else last
+    if kept + rebuilt != len(person_rows):  # every person on the tab is written or kept
+        raise RuntimeError("v2 log: a pass would write fewer people than the tab holds")
+    return {"insert": insert, "writes": writes, "clears": clears, "people_end": people_end,
+            "kept": kept, "rebuilt": rebuilt, "new": k, "taps_refreshed": taps_refreshed,
+            "people": len(person_rows) + k}
+
+
+def _v2_ranges(tab, writes):
+    """Writes as A1 ranges, consecutive whole rows joined into one range."""
+    out = []
+    for row, col, cells in sorted(writes, key=lambda w: (w[1], w[0])):
+        if out and out[-1][0] == (col, len(cells)) and out[-1][2] == row - 1:
+            out[-1][3].append(cells)
+            out[-1][2] = row
+        else:
+            out.append([(col, len(cells)), row, row, [cells]])
+    return [(f"{tab}!{_col_letter(c + 1)}{r1}:{_col_letter(c + n)}{r2}", vals)
+            for (c, n), r1, r2, vals in out]
+
+
+def _col_letter(n):
+    s = ""
+    while n:
+        n, rem = divmod(n - 1, 26)
+        s = chr(65 + rem) + s
+    return s
+
+
+def write_v2_tab(sheet, title, rows, taps=None):
+    """Write one pass: the heading row, every person (rebuilt, kept or new) and the
+    formats of A-K over the heading and the people. Creates the tab when it does not
+    exist; never touches another tab, a column past K, or a row that is not a person,
+    the heading or the framework's sample row."""
     n_cols = len(V2_HEADERS)
-    values = [list(V2_HEADERS)] + [v2_cells(r) for r in rows]
-    n_rows = len(values)
     tabs = sheet.tabs()
-    reqs = []
+    tab = _a1_tab(title)
     if title not in tabs:
-        grid_rows, grid_cols = n_rows + 100, n_cols
         reply = sheet.batch([{"addSheet": {"properties": {
             "title": title,
-            "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols,
+            "gridProperties": {"rowCount": len(rows) + 101, "columnCount": n_cols,
                                "frozenRowCount": 1}}}}])
         sheet_id = reply["replies"][0]["addSheet"]["properties"]["sheetId"]
-        created = True
+        have_rows, have_cols, existing, created = len(rows) + 101, n_cols, [], True
     else:
         props = tabs[title]
         sheet_id = props["sheetId"]
         grid = props.get("gridProperties", {})
         have_rows, have_cols = grid.get("rowCount", 0), grid.get("columnCount", 0)
-        grid_rows, grid_cols = max(have_rows, n_rows + 100), max(have_cols, n_cols)
-        if (grid_rows, grid_cols) != (have_rows, have_cols):
-            reqs.append({"updateSheetProperties": {
-                "properties": {"sheetId": sheet_id,
-                               "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols}},
-                "fields": "gridProperties.rowCount,gridProperties.columnCount"}})
+        existing = [list(r) + [""] * (n_cols - len(r)) for r in sheet.get(f"{tab}!A2:K")]
         created = False
-    reqs += v2_format_requests(sheet_id, grid_rows)
+    plan = v2_plan(existing, rows, taps or {})
+    reqs = []
+    if plan["insert"]:
+        at, count = plan["insert"]
+        reqs.append({"insertDimension": {"range": {"sheetId": sheet_id, "dimension": "ROWS",
+                                                   "startIndex": at - 1, "endIndex": at - 1 + count},
+                                         "inheritFromBefore": True}})
+        have_rows += count
+    need_rows = max(plan["people_end"], len(existing) + 1 + (plan["insert"] or (0, 0))[1]) + 100
+    grid_rows, grid_cols = max(have_rows, need_rows), max(have_cols, n_cols)
+    if (grid_rows, grid_cols) != (have_rows, have_cols):
+        reqs.append({"updateSheetProperties": {
+            "properties": {"sheetId": sheet_id,
+                           "gridProperties": {"rowCount": grid_rows, "columnCount": grid_cols}},
+            "fields": "gridProperties.rowCount,gridProperties.columnCount"}})
+    reqs += v2_format_requests(sheet_id, plan["people_end"])
     sheet.batch(reqs)
-    tab = _a1_tab(title)
-    sheet.put(f"{tab}!A1:K{n_rows}", values)
-    if grid_rows > n_rows:
-        sheet.clear(f"{tab}!A{n_rows + 1}:K{grid_rows}")
-    return {"created": created, "rows": n_rows - 1}
+    data = [(f"{tab}!A1:K1", [list(V2_HEADERS)])] + _v2_ranges(tab, plan["writes"])
+    sheet.put_many(data)
+    for r in plan["clears"]:
+        sheet.clear(f"{tab}!A{r}:K{r}")
+    return {"created": created, **{k: plan[k] for k in ("kept", "rebuilt", "new", "taps_refreshed",
+                                                       "people")},
+            "rows_inserted": plan["insert"][1] if plan["insert"] else 0}
 
 
 def run_testimonial_v2(dry_run=False, sheet=None, sleep=time.sleep):
-    """Build the V2 log and write it whole. {} when not configured, so /run is
-    unchanged where this is not deployed. dry_run: rows returned, no sheet call."""
+    """Build the V2 log and write it. {} when not configured, so /run is unchanged
+    where this is not deployed. dry_run: rows TextIt still returns, no sheet call."""
     if not _v2_configured():
         return {}
-    rows, stats = build_v2_rows(sleep=sleep)
+    rows, stats, taps = build_v2(sleep=sleep)
     if dry_run:
         stats["testimonial_v2_preview"] = [v2_display(r) for r in rows]
         return stats
     sheet = sheet or V2Sheet(TESTIMONIAL_SHEET_ID)
-    res = write_v2_tab(sheet, TESTIMONIAL_V2_TAB, rows)
+    res = write_v2_tab(sheet, TESTIMONIAL_V2_TAB, rows, taps)
     stats["testimonial_v2_tab_created"] = res["created"]
+    for k in ("people", "kept", "rebuilt", "new", "taps_refreshed", "rows_inserted"):
+        stats[f"testimonial_v2_{k}"] = res[k]
     return stats
 
 

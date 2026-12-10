@@ -4,6 +4,7 @@ Synthetic flow, runs, messages, people and taps only — no network. Run from th
     python -m unittest discover -s tests
 """
 import os
+import re
 import sys
 import unittest
 from unittest import mock
@@ -105,15 +106,15 @@ def _msg(text, created, flow=REQ, direction="in", uid=None):
 
 
 # The people (times UTC; tonight's send at 23:00Z = 6:00 PM Eastern)
-YES_TAP = "u-yes-tap"       # Yes first try, tapped twice
-LATER = "u-later"           # Later, then the reminder two days on
-OTHER_YES = "u-other-yes"   # "maybe" then "can I do it Sunday?" then "yes please"
-ONLY_OTHER = "u-only-other"  # one unparseable reply, still waiting
-SILENT = "u-silent"         # never answered
-TEST = "u-test"             # a test account
-TWICE = "u-twice"           # sent twice (a re-run): No first, then Yes
-NO_ASK = "u-no-ask"         # user type the split does not route: no message, no row
-NOT_IN_TABLE = "u-textit"   # not in the users table: TextIt answers
+YES_TAP = "00000000-0000-4000-8000-000000000001"       # Yes first try, tapped twice
+LATER = "00000000-0000-4000-8000-000000000002"           # Later, then the reminder two days on
+OTHER_YES = "00000000-0000-4000-8000-000000000003"   # "maybe" then "can I do it Sunday?" then "yes please"
+ONLY_OTHER = "00000000-0000-4000-8000-000000000004"  # one unparseable reply, still waiting
+SILENT = "00000000-0000-4000-8000-000000000005"         # never answered
+TEST = "00000000-0000-4000-8000-000000000006"             # a test account
+TWICE = "00000000-0000-4000-8000-000000000007"           # sent twice (a re-run): No first, then Yes
+NO_ASK = "00000000-0000-4000-8000-000000000008"         # user type the split does not route: no message, no row
+NOT_IN_TABLE = "00000000-0000-4000-8000-000000000009"   # not in the users table: TextIt answers
 
 RUNS = [
     _run(YES_TAP, "2026-12-10T23:00:01Z", ["split", "ask-v", "wait-v", "link-v"],
@@ -285,11 +286,11 @@ class TestRows(unittest.TestCase):
 
     def test_a_later_send_adds_rows_at_the_bottom_and_moves_none(self):
         _, before, _, _ = build()
-        later = _run("u-friday", "2026-12-11T23:30:00Z", ["split", "ask-v", "wait-v"])
-        who = dict(WHO, **{"u-friday": ("veteran", "va-baa", "")})
+        later = _run("00000000-0000-4000-8000-000000000010", "2026-12-11T23:30:00Z", ["split", "ask-v", "wait-v"])
+        who = dict(WHO, **{"00000000-0000-4000-8000-000000000010": ("veteran", "va-baa", "")})
         _, after, _, _ = build(Fakes(runs=RUNS + [later], who=who))
         self.assertEqual([r["UUID"] for r in after[:len(before)]], [r["UUID"] for r in before])
-        self.assertEqual(after[-1]["UUID"], "u-friday")
+        self.assertEqual(after[-1]["UUID"], "00000000-0000-4000-8000-000000000010")
 
     def test_messages_read_only_for_people_who_passed_the_reask(self):
         _, _, _, f = build()
@@ -421,77 +422,259 @@ class TestCells(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- the writer
-class FakeSheet:
+class SimSheet:
+    """A workbook in memory that answers the calls V2Sheet makes, the way the Sheets API does."""
+
     def __init__(self, tabs=None):
-        self.tabs_ = tabs if tabs is not None else {}
-        self.calls = []
+        # tabs: {title: rows (lists of cells, row 1 first)}
+        self.grid, self.props, self.calls = {}, {}, []
+        for i, (title, rows) in enumerate((tabs or {}).items()):
+            self.grid[title] = [list(r) for r in rows]
+            self.props[title] = {"sheetId": i, "title": title,
+                                 "gridProperties": {"rowCount": 1000, "columnCount": 26}}
+
+    def _id(self, sheet_id):
+        return next(t for t, p in self.props.items() if p["sheetId"] == sheet_id)
 
     def tabs(self):
         self.calls.append(("tabs",))
-        return self.tabs_
+        return {t: dict(p) for t, p in self.props.items()}
 
     def batch(self, reqs):
         self.calls.append(("batch", reqs))
-        if reqs and "addSheet" in reqs[0]:
-            return {"replies": [{"addSheet": {"properties": {"sheetId": 77}}}]}
+        for r in reqs:
+            if "addSheet" in r:
+                pr = r["addSheet"]["properties"]
+                self.props[pr["title"]] = {"sheetId": 77, "title": pr["title"],
+                                           "gridProperties": dict(pr["gridProperties"])}
+                self.grid[pr["title"]] = []
+                return {"replies": [{"addSheet": {"properties": {"sheetId": 77}}}]}
+            if "insertDimension" in r:
+                rng = r["insertDimension"]["range"]
+                g = self.grid[self._id(rng["sheetId"])]
+                while len(g) < rng["startIndex"]:
+                    g.append([])
+                for _ in range(rng["endIndex"] - rng["startIndex"]):
+                    g.insert(rng["startIndex"], [])
+                self.props[self._id(rng["sheetId"])]["gridProperties"]["rowCount"] += \
+                    rng["endIndex"] - rng["startIndex"]
+            if "updateSheetProperties" in r and "rowCount" in r["updateSheetProperties"]["fields"]:
+                pr = r["updateSheetProperties"]["properties"]
+                self.props[self._id(pr["sheetId"])]["gridProperties"].update(pr["gridProperties"])
         return {}
 
-    def put(self, rng, values):
-        self.calls.append(("put", rng, values))
+    @staticmethod
+    def _parse(rng):
+        m = re.match(r"^'(.*)'!([A-Z]+)(\d+)(?::([A-Z]+)(\d+)?)?$", rng)
+        title, c1, r1, c2, r2 = m.groups()
+        col = lambda s: sum((ord(ch) - 64) * 26 ** i for i, ch in enumerate(reversed(s)))  # noqa: E731
+        return (title.replace("''", "'"), int(r1), col(c1), int(r2) if r2 else None, col(c2) if c2 else col(c1))
+
+    def _set(self, title, row, col, value):
+        g = self.grid[title]
+        while len(g) < row:
+            g.append([])
+        line = g[row - 1]
+        while len(line) < col:
+            line.append("")
+        line[col - 1] = value
+
+    def get(self, rng):
+        self.calls.append(("get", rng))
+        title, r1, c1, r2, c2 = self._parse(rng)
+        out = []
+        for line in self.grid[title][r1 - 1:(r2 or len(self.grid[title]))]:
+            cells = list(line[c1 - 1:c2])
+            while cells and cells[-1] in ("", None):
+                cells.pop()
+            out.append(cells)
+        while out and not out[-1]:
+            out.pop()
+        return out
+
+    def put_many(self, data):
+        self.calls.append(("put_many", data))
+        for rng, values in data:
+            title, r1, c1, r2, c2 = self._parse(rng)
+            self.assert_fits = (r2 - r1 + 1, c2 - c1 + 1) == (len(values), max(len(v) for v in values))
+            assert self.assert_fits, rng
+            for i, v in enumerate(values):
+                for j, cell in enumerate(v):
+                    self._set(title, r1 + i, c1 + j, cell)
 
     def clear(self, rng):
         self.calls.append(("clear", rng))
+        title, r1, c1, r2, c2 = self._parse(rng)
+        for r in range(r1, (r2 or r1) + 1):
+            for c in range(c1, c2 + 1):
+                if r - 1 < len(self.grid[title]) and c - 1 < len(self.grid[title][r - 1]):
+                    self.grid[title][r - 1][c - 1] = ""
+
+    def row(self, title, n, width=11):
+        line = self.grid[title][n - 1] if n - 1 < len(self.grid[title]) else []
+        return (list(line) + [""] * width)[:width] if width else list(line)
+
+    def people(self, title):
+        return [str(r[0]) for r in self.grid[title][1:] if r and main._UUID_RE.match(str(r[0]))]
 
 
 def _formats(calls):
     return [r for c in calls if c[0] == "batch" for r in c[1] if "addSheet" not in r]
 
 
+TAB = "V2 Testimonial Requests"
+SAMPLE = ["SAMPLE ROW (example, not a real person)", "veteran", "va-baa", 46366.75, "Later", 46366.7527,
+          "can I do it this weekend?", 46368.75, 2, 46368.7548, 46369.3854]
+OLD = "11111111-2222-4333-8444-555555555555"   # on the tab, no longer returned by TextIt
+OLD_ROW = [OLD, "veteran", "va-phoenix", 46366.75, "Yes", 46366.76, "not sure | ok", 46368.75, 1, 46366.8, 46366.8]
+
+
+def live_pass(sheet, rows=None, taps=None):
+    rows = build()[1] if rows is None else rows
+    return main.write_v2_tab(sheet, TAB, rows, TAPS if taps is None else taps)
+
+
 class TestWriter(unittest.TestCase):
     def setUp(self):
         _, self.rows, _, _ = build()
 
-    def test_creates_the_tab_when_missing(self):
-        s = FakeSheet({"Requests": {"sheetId": 0, "title": "Requests",
-                                    "gridProperties": {"rowCount": 1000, "columnCount": 26}}})
-        res = main.write_v2_tab(s, "V2 Testimonial Requests", self.rows)
+    def test_creates_the_tab_when_missing_and_never_touches_v1(self):
+        v1 = [["uuid", "timestamp", "Response"], ["a", "b", "c"]]
+        s = SimSheet({"V1 Testimonial Requests": v1})
+        res = live_pass(s)
         self.assertTrue(res["created"])
-        add = s.calls[1][1][0]["addSheet"]["properties"]
-        self.assertEqual(add["title"], "V2 Testimonial Requests")
-        self.assertEqual(add["gridProperties"]["frozenRowCount"], 1)
-        # the V1 tab is never named in any call
-        self.assertNotIn("Requests'!", str([c for c in s.calls if c[0] in ("put", "clear")]).replace("V2 Testimonial Requests'!", ""))
+        self.assertEqual(s.grid["V1 Testimonial Requests"], v1)
+        self.assertEqual(s.row(TAB, 1), HEADINGS)
+        self.assertEqual(s.people(TAB), [r["UUID"] for r in self.rows])
+        for c in s.calls:
+            self.assertNotIn("V1 Testimonial Requests'", str(c))
 
-    def test_writes_a1_to_k_whole_header_first(self):
-        s = FakeSheet({"V2 Testimonial Requests": {"sheetId": 5, "gridProperties": {"rowCount": 1000,
-                                                                                    "columnCount": 26}}})
-        main.write_v2_tab(s, "V2 Testimonial Requests", self.rows)
-        put = [c for c in s.calls if c[0] == "put"]
-        self.assertEqual(len(put), 1)
-        self.assertEqual(put[0][1], f"'V2 Testimonial Requests'!A1:K{len(self.rows) + 1}")
-        self.assertEqual(put[0][2][0], HEADINGS)
-        self.assertEqual(len(put[0][2]), len(self.rows) + 1)
-        for v in put[0][2]:
-            self.assertEqual(len(v), 11)
+    def test_first_pass_on_the_framework_replaces_the_sample_row(self):
+        s = SimSheet({TAB: [HEADINGS, SAMPLE]})
+        res = live_pass(s)
+        self.assertEqual(s.row(TAB, 2), main.v2_cells(self.rows[0]))
+        self.assertEqual(res["new"], len(self.rows))
+        self.assertFalse(any(str(r[0]).startswith("SAMPLE") for r in s.grid[TAB] if r))
 
-    def test_clears_only_a_to_k_below_the_rows(self):
-        s = FakeSheet({"V2 Testimonial Requests": {"sheetId": 5, "gridProperties": {"rowCount": 1000,
-                                                                                    "columnCount": 26}}})
-        main.write_v2_tab(s, "V2 Testimonial Requests", self.rows)
-        clears = [c[1] for c in s.calls if c[0] == "clear"]
-        self.assertEqual(clears, [f"'V2 Testimonial Requests'!A{len(self.rows) + 2}:K1000"])
+    def test_the_sample_row_is_cleared_when_nobody_is_sent_yet(self):
+        s = SimSheet({TAB: [HEADINGS, SAMPLE]})
+        live_pass(s, rows=[], taps={})
+        self.assertEqual(s.row(TAB, 2), [""] * 11)
+        self.assertIn(("clear", f"'{TAB}'!A2:K2"), s.calls)
 
-    def test_formats_touch_only_columns_a_to_k(self):
-        s = FakeSheet({"V2 Testimonial Requests": {"sheetId": 5, "gridProperties": {"rowCount": 1000,
-                                                                                    "columnCount": 26}}})
-        main.write_v2_tab(s, "V2 Testimonial Requests", self.rows)
+    def test_a_person_with_no_run_is_kept_unchanged(self):
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW]})
+        res = live_pass(s, taps=dict(TAPS))
+        self.assertEqual(s.row(TAB, 2), OLD_ROW)
+        self.assertEqual((res["kept"], res["taps_refreshed"]), (1, 0))
+
+    def test_a_kept_person_gets_only_their_taps_refreshed(self):
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW]})
+        taps = dict(TAPS, **{OLD: (3, "2026-12-10T23:30:00Z", "2027-03-20T15:00:00Z")})
+        res = live_pass(s, taps=taps)
+        r = s.row(TAB, 2)
+        self.assertEqual(r[:8], OLD_ROW[:8])
+        self.assertEqual(r[8:], [3, main.v2_serial("2026-12-10T23:30:00Z"), main.v2_serial("2027-03-20T15:00:00Z")])
+        self.assertEqual(res["taps_refreshed"], 1)
+        writes = [d for c in s.calls if c[0] == "put_many" for d in c[1]]
+        self.assertIn(f"'{TAB}'!I2:K2", [w[0] for w in writes])
+        self.assertNotIn(f"'{TAB}'!A2:K2", [w[0] for w in writes])
+
+    def test_a_person_with_a_run_is_rebuilt_in_place(self):
+        stale = [YES_TAP, "veteran", "va-baa", 46366.75, "No answer", "", "", "", 0, "", ""]
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW, stale]})
+        res = live_pass(s)
+        by = {r["UUID"]: r for r in self.rows}
+        self.assertEqual(s.row(TAB, 3), main.v2_cells(by[YES_TAP]))
+        self.assertEqual(s.row(TAB, 2), OLD_ROW)
+        self.assertEqual(res["rebuilt"], 1)
+
+    def test_new_people_go_after_the_last_person_and_rows_never_move(self):
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW]})
+        live_pass(s)
+        self.assertEqual(s.people(TAB), [OLD] + [r["UUID"] for r in self.rows])
+        before = s.people(TAB)
+        later = _run("00000000-0000-4000-8000-000000000010", "2026-12-11T23:30:00Z", ["split", "ask-v", "wait-v"])
+        who = dict(WHO, **{"00000000-0000-4000-8000-000000000010": ("veteran", "va-baa", "")})
+        live_pass(s, rows=build(Fakes(runs=RUNS + [later], who=who))[1])
+        self.assertEqual(s.people(TAB), before + ["00000000-0000-4000-8000-000000000010"])
+
+    def test_the_tab_order_is_kept_even_when_live_order_differs(self):
+        rows = list(reversed(self.rows))
+        s = SimSheet({TAB: [HEADINGS] + [main.v2_cells(r) for r in rows]})
+        live_pass(s)
+        self.assertEqual(s.people(TAB), [r["UUID"] for r in rows])
+
+    def test_never_fewer_people_than_the_tab_held(self):
+        s = SimSheet({TAB: [HEADINGS]})
+        live_pass(s)
+        held = s.people(TAB)
+        res = live_pass(s, rows=[], taps={})  # TextIt has archived every run
+        self.assertEqual(s.people(TAB), held)
+        self.assertEqual((res["kept"], res["rebuilt"], res["new"], res["people"]), (len(held), 0, 0, len(held)))
+
+    def test_rows_typed_below_the_last_person_are_untouched(self):
+        note = ["Totals (typed by hand)", "", "", "", "=COUNTIF(E2:E9,\"Yes\")"]
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW, note]})
+        res = live_pass(s)
+        n = len(self.rows)
+        self.assertEqual(res["rows_inserted"], n)
+        self.assertEqual(s.row(TAB, 3 + n, width=0), note)  # moved down, not changed
+        self.assertEqual(s.people(TAB), [OLD] + [r["UUID"] for r in self.rows])
+        res2 = live_pass(s)
+        self.assertEqual(res2["rows_inserted"], 0)
+        self.assertEqual(s.row(TAB, 3 + n, width=0), note)
+
+    def test_a_typed_row_far_below_needs_no_insert(self):
+        note = ["typed far below"]
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW] + [[]] * 20 + [note]})
+        res = live_pass(s)
+        self.assertEqual(res["rows_inserted"], 0)
+        self.assertEqual(s.row(TAB, 23, width=0), note)
+
+    def test_rows_typed_between_people_and_columns_past_k_are_untouched(self):
+        mid = ["-- Friday --"]
+        a = list(OLD_ROW) + ["her note"]
+        s = SimSheet({TAB: [HEADINGS, a, mid, [YES_TAP] + [""] * 10 + ["call back"]]})
+        live_pass(s)
+        self.assertEqual(s.row(TAB, 2, width=0), a)
+        self.assertEqual(s.row(TAB, 3, width=0), mid)
+        self.assertEqual(s.row(TAB, 4, width=0)[11], "call back")
+
+    def test_nothing_is_cleared_but_the_sample_row(self):
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW]})
+        live_pass(s)
+        live_pass(s, rows=[], taps={})
+        self.assertFalse([c for c in s.calls if c[0] == "clear"])
+
+    def test_a_second_pass_changes_nothing(self):
+        s = SimSheet({TAB: [HEADINGS, SAMPLE]})
+        live_pass(s)
+        first = [list(r) for r in s.grid[TAB]]
+        live_pass(s)
+        self.assertEqual(s.grid[TAB], first)
+
+    def test_heading_row_rewritten(self):
+        s = SimSheet({TAB: [["uuid", "old"], OLD_ROW]})
+        live_pass(s)
+        self.assertEqual(s.row(TAB, 1), HEADINGS)
+
+    def test_formats_cover_the_heading_and_the_people_only(self):
+        note = ["typed"]
+        s = SimSheet({TAB: [HEADINGS, OLD_ROW, [], [], note]})
+        live_pass(s)
+        end = 2 + len(self.rows)  # the last person's row
         for r in _formats(s.calls):
             if "repeatCell" in r:
                 rng = r["repeatCell"]["range"]
-                self.assertEqual(rng["sheetId"], 5)
+                self.assertEqual(rng["sheetId"], 0)
                 self.assertLessEqual(rng["endColumnIndex"], 11)
+                self.assertLessEqual(rng["endRowIndex"], end)
             if "updateDimensionProperties" in r:
                 self.assertLessEqual(r["updateDimensionProperties"]["range"]["endIndex"], 11)
+        top = [r["repeatCell"]["range"] for r in _formats(s.calls) if "repeatCell" in r
+               and r["repeatCell"]["fields"] == "userEnteredFormat.verticalAlignment"]
+        self.assertEqual(top[-1]["endRowIndex"], end)
 
     def test_the_formats(self):
         reqs = main.v2_format_requests(5, 300)
@@ -520,22 +703,34 @@ class TestWriter(unittest.TestCase):
         self.assertEqual([w["range"]["startIndex"] for w in widths], list(range(11)))
         self.assertGreaterEqual(main.V2_WIDTHS[0], 270)  # a uuid, whole
 
-    def test_grows_a_small_grid_and_keeps_a_wide_one(self):
-        s = FakeSheet({"V2 Testimonial Requests": {"sheetId": 5, "gridProperties": {"rowCount": 2,
-                                                                                    "columnCount": 11}}})
-        main.write_v2_tab(s, "V2 Testimonial Requests", self.rows)
-        grow = [r for r in _formats(s.calls) if "updateSheetProperties" in r
-                and "rowCount" in r["updateSheetProperties"]["fields"]]
-        self.assertEqual(grow[0]["updateSheetProperties"]["properties"]["gridProperties"],
-                         {"rowCount": len(self.rows) + 101, "columnCount": 11})
+    def test_no_people_no_body_formats(self):
+        reqs = main.v2_format_requests(5, 1)
+        for r in reqs:
+            if "repeatCell" in r:
+                self.assertEqual((r["repeatCell"]["range"]["startRowIndex"],
+                                  r["repeatCell"]["range"]["endRowIndex"]), (0, 1))
 
-    def test_an_empty_log_writes_the_header_and_clears_the_sample_row(self):
-        s = FakeSheet({"V2 Testimonial Requests": {"sheetId": 5, "gridProperties": {"rowCount": 1000,
-                                                                                    "columnCount": 26}}})
-        main.write_v2_tab(s, "V2 Testimonial Requests", [])
-        self.assertEqual([c for c in s.calls if c[0] == "put"][0][1:], ("'V2 Testimonial Requests'!A1:K1",
-                                                                         [HEADINGS]))
-        self.assertEqual([c[1] for c in s.calls if c[0] == "clear"], ["'V2 Testimonial Requests'!A2:K1000"])
+    def test_grows_a_small_grid(self):
+        s = SimSheet({TAB: [HEADINGS]})
+        s.props[TAB]["gridProperties"] = {"rowCount": 2, "columnCount": 11}
+        live_pass(s)
+        self.assertGreaterEqual(s.props[TAB]["gridProperties"]["rowCount"], len(self.rows) + 101)
+
+    def test_existing_cells_are_read_as_stored(self):
+        class R:
+            status_code, content = 200, b"x"
+
+            def json(self):
+                return {"values": [["a"]]}
+
+            def raise_for_status(self):
+                pass
+        http = mock.Mock()
+        http.request.return_value = R()
+        main.V2Sheet("book-1", token="tok", session=http).get("'T'!A2:K")
+        params = http.request.call_args.kwargs["params"]
+        self.assertEqual((params["valueRenderOption"], params["dateTimeRenderOption"]),
+                         ("UNFORMATTED_VALUE", "SERIAL_NUMBER"))
 
     def test_a_refused_write_names_the_sharing(self):
         class R:
@@ -559,11 +754,13 @@ class TestPass(unittest.TestCase):
         self.assertEqual(list(stats["testimonial_v2_preview"][0]), HEADINGS)
 
     def test_a_pass_writes_the_tab_named_by_the_setting(self):
-        f, s = Fakes(), FakeSheet()
+        f, s = Fakes(), SimSheet({TAB: [HEADINGS, OLD_ROW]})
         with f.patch():
             stats = main.run_testimonial_v2(sheet=s, sleep=lambda x: None)
-        self.assertTrue(stats["testimonial_v2_tab_created"])
-        self.assertEqual([c for c in s.calls if c[0] == "put"][0][1][:26], "'V2 Testimonial Requests'!")
+        self.assertFalse(stats["testimonial_v2_tab_created"])
+        self.assertEqual((stats["testimonial_v2_people"], stats["testimonial_v2_kept"],
+                          stats["testimonial_v2_new"]), (8, 1, 7))
+        self.assertEqual(s.people(TAB)[0], OLD)
 
     def test_unset_settings_skip_the_pass(self):
         for name in ("TESTIMONIAL_V2_FLOW", "TESTIMONIAL_V2_TAB", "TESTIMONIAL_V2_CLICKS_TABLE",

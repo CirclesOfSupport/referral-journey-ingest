@@ -183,20 +183,28 @@ Columns, fixed in the code in this order (nothing in the data adds, removes or m
   set each Yes / No / Later answer is the last incoming one at or before that answer's time, and
   is left out of `Other replies`. Messages are read only for people whose run went through the
   re-ask. Replies to the reminder are not read: the reminder asks nothing.
-- Rows are in the order the requests went out, so a row never moves; a later send adds rows at
-  the bottom. Times are Eastern date-time cells (`m/d/yyyy h:mm AM/PM`).
-- Each pass writes `A1:K`, clears `A:K` below the last row, and sets the formats of `A:K`: the
-  heading row bold, wrapped and frozen; `Other replies` wrapped; every cell at the top; one width
-  per column. Nothing to the right of `K`, and no other tab, is touched. The tab is created if it
-  is missing.
+- A row once written stays. TextIt moves runs and messages older than 90 days out of its API
+  into archives, so each pass reads the tab first: a person TextIt still returns is rebuilt from
+  live data in their row; a person it no longer returns keeps their row exactly as it stands (only
+  `Link taps`, `First tap` and `Last tap` are refreshed, from the taps table, which keeps
+  everything). New people are added after the last person on the tab, in the order their requests
+  went out; rows never move. If rows typed by hand sit where the new people would go, that many rows
+  are inserted first, so the typed rows move down unchanged. Times are Eastern date-time cells
+  (`m/d/yyyy h:mm AM/PM`).
+- Each pass writes the heading row and the people's rows only, and sets the formats of `A:K` over
+  the heading and the people: the heading row bold, wrapped and frozen; `Other replies` wrapped;
+  every cell at the top; one width per column. The only row it clears is the template's
+  `SAMPLE ROW`. Nothing to the right of `K`, no row typed by hand and no other tab is touched. The
+  tab is created if it is missing.
 - Writes go through the Sheets API as the service's own account, which must be an editor of the
   workbook (a refusal returns 403 naming that). BigQuery is read the same way.
 
 `POST /run-testimonial-v2` runs this pass alone (an hourly schedule calls it); `{"dry_run": true}`
 returns the rows as they would read, with no sheet call. It also runs at the end of `/run`.
-Returns `testimonial_v2_rows`, `_answered`, `_reminded`, `_tapped`, `_test_left_out`,
-`_no_type_or_org` (and `_notes` when the users table could not be read or not everyone was looked
-up), or 400 when its settings are unset.
+Returns `testimonial_v2_rows` (people TextIt still returns), `_answered`, `_reminded`, `_tapped`,
+`_test_left_out`, `_no_type_or_org` (and `_notes` when the users table could not be read or not
+everyone was looked up), and after a write `_people` (on the tab), `_kept`, `_rebuilt`, `_new`,
+`_taps_refreshed`, `_rows_inserted`; or 400 when its settings are unset.
 
 ## ACMF follow-up survey answer log (its own tab)
 
