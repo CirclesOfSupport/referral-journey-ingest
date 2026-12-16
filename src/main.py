@@ -35,6 +35,7 @@ Endpoints:
   POST /run    -> incremental (default) or {"rebuild": true}
   POST /run-testimonial, /run-survey, /run-acmf-survey, /run-testimonial-v2 -> one module only
   POST /run-acmf-queue -> the ACMF offer queue (ITDO-556); {"dry_run": true} lists only
+  POST /run-event-starts -> event reminder and day-after starts (ITDO-586); {"dry_run": true} lists only
 """
 import json
 import os
@@ -2902,6 +2903,244 @@ def run_acmf_queue(now=None, live=None):
     return stats
 
 
+# ================================================================ EVENT STARTS (ITDO-586)
+# The holiday community-event pilot: a veteran who answered Yes or Maybe to "Do you think
+# you will attend?" in the pilot's main flow gets the reminder flow at the event's reminder
+# time and the day-after flow at its day-after time. The service starts both: no contact
+# field, campaign or group holds the times. Each hourly pass reads the main flow's runs,
+# works out which start is due for whom, and starts it once.
+#
+#   EVENT_MAIN_FLOW      the main flow (results `attend` and `event_row`); unset = no-op
+#   EVENT_REMINDER_FLOW  started with params {"event_row": "_N"}
+#   EVENT_DAYAFTER_FLOW  started with params {"event_row": "_N"}
+#   EVENT_SCHEDULE       per event row, three UTC times: reminder / event start / day-after,
+#                        "_2=2026-12-17T17:00Z/2026-12-18T16:30Z/2026-12-19T19:00Z;_3=..."
+#   EVENT_STARTS_LIVE    "yes" starts; anything else lists who would be started
+#
+# A start is due from its time until its window closes: the reminder until the event
+# starts, the day-after until EVENT_DAYAFTER_HOURS after its time. Before a start the
+# contact's own runs are read (any run of the flow to start = already started, never
+# twice) and then the contact itself: not in a flow -> start (and TextIt is told to skip
+# anyone who entered a flow since that read); in a flow -> the ACMF queue's interrupt
+# table (acmf_interrupt_rules, the same ACMF_INTERRUPT_RULES setting): a listed flow
+# quiet for its hours may be interrupted, anything else is "not now", tried again next
+# hour while the window is open. In the first hour after a window closes, anyone never
+# started is logged as missed.
+EVENT_MAIN_FLOW = os.environ.get("EVENT_MAIN_FLOW")
+EVENT_REMINDER_FLOW = os.environ.get("EVENT_REMINDER_FLOW")
+EVENT_DAYAFTER_FLOW = os.environ.get("EVENT_DAYAFTER_FLOW")
+EVENT_SCHEDULE = os.environ.get("EVENT_SCHEDULE", "")
+EVENT_STARTS_LIVE = os.environ.get("EVENT_STARTS_LIVE", "").strip().lower() == "yes"
+EVENT_DAYAFTER_HOURS = float(os.environ.get("EVENT_DAYAFTER_HOURS", "10"))
+EVENT_PACE_SEC = float(os.environ.get("EVENT_PACE_SEC", "1.5"))  # between per-contact TextIt reads
+EVENT_BATCH = 100              # flow_starts takes at most 100 contacts
+EVENT_MISSED_CHECK = timedelta(hours=1)
+EVENT_RECENT_DAYS = 8          # how far back a contact's runs and messages are read
+EVENT_ATTEND_KEY = "attend"
+EVENT_ROW_KEY = "event_row"
+EVENT_ATTEND_IN = ("Yes", "Maybe/Unsure")
+EVENT_ROW_RE = re.compile(r"^_[0-9]+$")
+EVENT_STARTS = ("reminder", "dayafter")
+
+
+def event_schedule(spec=None):
+    """{"_2": {"reminder": dt, "event": dt, "dayafter": dt}, ...} from EVENT_SCHEDULE.
+    Raises ValueError on anything it cannot read, so a bad setting fails the run loudly."""
+    spec = EVENT_SCHEDULE if spec is None else spec
+    out = {}
+    for part in (spec or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        row, _, times = part.partition("=")
+        row = row.strip()
+        if not EVENT_ROW_RE.match(row):
+            raise ValueError(f"EVENT_SCHEDULE: bad event row {row!r}")
+        bits = [_parse_iso(t.strip()) for t in times.split("/")]
+        if len(bits) != 3 or any(b is None or b.tzinfo is None for b in bits):
+            raise ValueError(f"EVENT_SCHEDULE: row {row} needs three UTC times, reminder/event/day-after")
+        rem, event, day = bits
+        if not rem < event < day:
+            raise ValueError(f"EVENT_SCHEDULE: row {row} times out of order")
+        if row in out:
+            raise ValueError(f"EVENT_SCHEDULE: row {row} given twice")
+        out[row] = {"reminder": rem, "event": event, "dayafter": day}
+    if not out:
+        raise ValueError("EVENT_SCHEDULE is empty")
+    return out
+
+
+def event_window(times, start):
+    """(opens, closes) of one start for one event row."""
+    if start == "reminder":
+        return times["reminder"], times["event"]
+    return times["dayafter"], times["dayafter"] + timedelta(hours=EVENT_DAYAFTER_HOURS)
+
+
+def event_slot(now, opens, closes):
+    """"not yet due" | "due" | "just closed" (the first hour after the window) | "closed"."""
+    if now < opens:
+        return "not yet due"
+    if now < closes:
+        return "due"
+    if now < closes + EVENT_MISSED_CHECK:
+        return "just closed"
+    return "closed"
+
+
+def event_people(runs):
+    """(people, out) from the main flow's runs. people: {contact uuid: {"row", "attend",
+    "run", "run_created"}} for those whose latest run with an attend answer says Yes or
+    Maybe/Unsure. out: counts of everyone else, by reason."""
+    latest = {}
+    seen = set()
+    for run in runs:
+        uid = (run.get("contact") or {}).get("uuid")
+        if not uid:
+            continue
+        seen.add(uid)
+        values = run.get("values") or {}
+        if not (values.get(EVENT_ATTEND_KEY) or {}).get("category"):
+            continue
+        created = _parse_iso(run.get("created_on")) or datetime.min.replace(tzinfo=timezone.utc)
+        if uid not in latest or created > latest[uid][0]:
+            latest[uid] = (created, run)
+    people, out = {}, {}
+    for uid in seen:
+        if uid not in latest:
+            out["no attend answer"] = out.get("no attend answer", 0) + 1
+            continue
+        created, run = latest[uid]
+        values = run.get("values") or {}
+        attend = values[EVENT_ATTEND_KEY]["category"]
+        row = ((values.get(EVENT_ROW_KEY) or {}).get("value") or "").strip()
+        if attend not in EVENT_ATTEND_IN:
+            out[f"attend {attend}"] = out.get(f"attend {attend}", 0) + 1
+            continue
+        if not EVENT_ROW_RE.match(row):
+            out["no event row"] = out.get("no event row", 0) + 1
+            log.warning("event-starts %s answered %s with no event row", uid, attend)
+            continue
+        people[uid] = {"row": row, "attend": attend, "run": run.get("uuid"),
+                       "run_created": created}
+    return people, out
+
+
+def _event_flow(start):
+    return EVENT_REMINDER_FLOW if start == "reminder" else EVENT_DAYAFTER_FLOW
+
+
+def event_already_started(contact_uuid, flow_uuid, since):
+    """True if the contact has any run of flow_uuid modified since `since`. TextIt refuses
+    runs.json with both contact and flow (400), so the contact's runs are read and the
+    flow is matched here."""
+    for r in _iter_pages("runs.json", {"contact": contact_uuid, "after": since.isoformat()}):
+        if (r.get("flow") or {}).get("uuid") == flow_uuid:
+            return True
+    return False
+
+
+def event_contact_ready(contact_uuid, now, rules):
+    """(verdict, reason, test). verdict: "free" (in no flow), "interrupt" (in a listed flow
+    that has been quiet for its hours), or "not now" / "skip" with the reason. Read at the
+    moment of the decision, never from an earlier read."""
+    found = list(_iter_pages("contacts.json", {"uuid": contact_uuid}))
+    if not found:
+        return "skip", "contact not found", False
+    c = found[0]
+    test = str((c.get("fields") or {}).get("testaccount") or "").strip().lower() in ("yes", "true", "1")
+    if c.get("status", "active") != "active":
+        return "skip", f"contact {c.get('status')}", test
+    cur = c.get("flow") or {}
+    flow = cur.get("uuid")
+    if not flow:
+        return "free", "", test
+    name = cur.get("name", flow)
+    if flow not in rules:
+        return "not now", f"in a flow that is not interrupted: {name}", test
+    # quiet = no message either way for the listed hours (the ACMF queue's measure)
+    since = (now - timedelta(days=EVENT_RECENT_DAYS)).isoformat()
+    stamps = [_parse_iso(m.get("created_on")) for m in
+              _iter_pages("messages.json", {"contact": contact_uuid, "after": since})]
+    stamps = [t for t in stamps if t]
+    last = max(stamps) if stamps else datetime.min.replace(tzinfo=timezone.utc)
+    if now - last < timedelta(hours=rules[flow]):
+        return "not now", f"mid-conversation in {name}", test
+    return "interrupt", f"interrupts {name} (quiet {rules[flow]:g} h)", test
+
+
+def event_start(flow_uuid, contact_uuids, row, exclude_active):
+    """Start contacts in a flow with {"event_row": row}, at most EVENT_BATCH per call.
+    exclude_active=True makes TextIt skip anyone who is in a flow by the time it starts."""
+    ids = list(contact_uuids)
+    for i in range(0, len(ids), EVENT_BATCH):
+        _textit_post("flow_starts.json", {"flow": flow_uuid, "contacts": ids[i:i + EVENT_BATCH],
+                                          "params": {"event_row": row},
+                                          "exclude_active": bool(exclude_active)})
+
+
+def run_event_starts(now=None, live=None, sleep=time.sleep):
+    """One hourly pass. Returns stats with one decision per person per start; starts
+    nobody unless live (default: EVENT_STARTS_LIVE)."""
+    if not EVENT_MAIN_FLOW:
+        return {"event_starts_skipped": "EVENT_MAIN_FLOW not set"}
+    if not (EVENT_REMINDER_FLOW and EVENT_DAYAFTER_FLOW):
+        raise RuntimeError("EVENT_REMINDER_FLOW and EVENT_DAYAFTER_FLOW must be set with EVENT_MAIN_FLOW")
+    schedule = event_schedule()
+    live = EVENT_STARTS_LIVE if live is None else live
+    now = now or datetime.now(timezone.utc)
+    rules = acmf_interrupt_rules()
+    people, out = event_people(iter_runs(EVENT_MAIN_FLOW))
+    stats = {"event_starts_live": live, "event_now": now.isoformat(),
+             "event_people": len(people), "event_not_in": out, "decisions": []}
+    counts = {}
+    to_start = {}  # (start, row, exclude_active) -> [uuid]
+    first_read = True
+    for uid in sorted(people, key=lambda u: (people[u]["row"], u)):
+        p = people[uid]
+        times = schedule.get(p["row"])
+        for start in EVENT_STARTS:
+            d = {"uuid": uid, "row": p["row"], "attend": p["attend"], "start": start}
+            if times is None:
+                d.update(decision="skip", reason="event row not in EVENT_SCHEDULE")
+            else:
+                opens, closes = event_window(times, start)
+                slot = event_slot(now, opens, closes)
+                d["due"] = opens.isoformat()
+                if slot in ("not yet due", "closed"):
+                    d.update(decision=slot, reason="")
+                else:
+                    if not first_read:
+                        sleep(EVENT_PACE_SEC)
+                    first_read = False
+                    flow = _event_flow(start)
+                    since = min(p["run_created"], now - timedelta(days=EVENT_RECENT_DAYS))
+                    if event_already_started(uid, flow, since):
+                        d.update(decision="already started", reason="")
+                    elif slot == "just closed":
+                        d.update(decision="missed", reason=f"window closed {closes.isoformat()}")
+                        log.warning("event-starts missed %s", d)
+                    else:
+                        sleep(EVENT_PACE_SEC)
+                        verdict, why, test = event_contact_ready(uid, now, rules)
+                        if test:
+                            d["test_account"] = True
+                        if verdict in ("free", "interrupt"):
+                            to_start.setdefault((start, p["row"], verdict == "free"), []).append(uid)
+                            d.update(decision="start" if live else "would start", reason=why)
+                        else:
+                            d.update(decision=verdict, reason=why)
+            counts[f"{start} {d['decision']}"] = counts.get(f"{start} {d['decision']}", 0) + 1
+            stats["decisions"].append(d)
+            log.info("event-starts %s", d)
+    if live:
+        for (start, row, free), uids in sorted(to_start.items()):
+            event_start(_event_flow(start), uids, row, exclude_active=free)
+    stats["event_counts"] = counts
+    stats["event_started" if live else "event_would_start"] = sum(len(v) for v in to_start.values())
+    return stats
+
+
 # ================================================================================
 
 
@@ -3111,6 +3350,21 @@ def seed_acmf_offers_endpoint():
         stats = seed_acmf_offers()
     except Exception as e:
         log.exception("acmf offer seed failed")
+        return jsonify({"status": "error", "error": str(e), "started": started}), 500
+    return jsonify({"status": "ok", "started": started, **stats})
+
+
+@app.route("/run-event-starts", methods=["POST"])
+def run_event_starts_endpoint():
+    """Event reminder and day-after starts only (ITDO-586) — nothing else touched. Body
+    {"dry_run": true} lists who it would start without starting anyone, even when
+    EVENT_STARTS_LIVE=yes. A no-op while EVENT_MAIN_FLOW is unset."""
+    started = datetime.now(timezone.utc).isoformat()
+    body = request.get_json(silent=True) or {}
+    try:
+        stats = run_event_starts(live=False if body.get("dry_run") else None)
+    except Exception as e:
+        log.exception("event starts failed")
         return jsonify({"status": "error", "error": str(e), "started": started}), 500
     return jsonify({"status": "ok", "started": started, **stats})
 

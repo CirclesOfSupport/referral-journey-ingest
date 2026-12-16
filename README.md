@@ -287,6 +287,8 @@ POST /run     -> full rebuild:  body {"rebuild": true}   (ignores watermarks, re
 
 `POST /run-testimonial-v2` — the V2 testimonial log only; `{"dry_run": true}` returns rows without writing.
 
+`POST /run-event-starts` — the event reminder and day-after starts only; `{"dry_run": true}` lists without starting.
+
 `POST /run-testimonial` — the testimonial log only (referral funnel untouched); returns `{"status","testimonial_rows","testimonial_inserted","testimonial_updated"}`, or 400 if the testimonial vars are unset.
 
 ## Config — Cloud Run CONSOLE env vars (NOT cloudbuild.yaml)
@@ -419,3 +421,40 @@ TextIt already shows; it starts nothing).
 (the July pilot, which TextIt no longer returns), then the recent offer-flow runs. It is the only
 code path that reads the referral log for the queue, and it is safe to repeat. The service writes
 BigQuery through its REST API as the service's own account (no client library).
+
+## Event reminder and day-after starts (`POST /run-event-starts`)
+
+For the holiday community-event pilot. A veteran who answers Yes or Maybe/Unsure to "Do you
+think you will attend?" in the pilot's main flow gets the reminder flow at their event's reminder
+time and the day-after flow at its day-after time. Nothing is stored in contact fields, campaigns
+or groups: each run (hourly, at five past the hour) works it out from TextIt.
+
+1. Reads every run of `EVENT_MAIN_FLOW`. A person's latest run with an `attend` answer decides;
+   `Yes` and `Maybe/Unsure` are in, with that run's `event_row` (`_2` … `_7`). `No`, `Other` and
+   no answer are out (counted in `event_not_in`).
+2. For each person, each start (reminder, day-after) is:
+   - **not yet due** before its time (no TextIt read);
+   - **due** from its time until its window closes — the reminder until the event starts, the
+     day-after until `EVENT_DAYAFTER_HOURS` (10) after its time;
+   - **missed** if, in the first hour after the window closes, the person was never started;
+   - **closed** after that (no read).
+3. A due start is made once. The contact's own runs are read first: any run of the flow to start
+   means already started. Then the contact itself, at that moment: in no flow → start (TextIt is
+   also told to skip anyone who has entered a flow since that read); in a flow → the same
+   interrupt table as the ACMF queue (`ACMF_INTERRUPT_RULES`): a listed flow with no message
+   either way for its hours may be interrupted, anything else is "not now" and is tried again
+   next hour while the window is open. Stopped or blocked contacts are skipped; test accounts
+   are marked in the decision line.
+4. Starts go per event row, at most 100 contacts a call, with `params {"event_row": "_N"}`
+   (the reminder and day-after flows read `@trigger.params.event_row`).
+
+Every person gets one decision line per start (contact, row, start, due time, decision, reason)
+in the response and the service log. Nothing is started unless `EVENT_STARTS_LIVE=yes`;
+`{"dry_run": true}` always lists only. No-op while `EVENT_MAIN_FLOW` is unset.
+
+Settings: `EVENT_MAIN_FLOW`, `EVENT_REMINDER_FLOW`, `EVENT_DAYAFTER_FLOW`, `EVENT_STARTS_LIVE`, and
+`EVENT_SCHEDULE` — per event row its reminder time, event start and day-after time in UTC,
+rows separated by `;`:
+`_2=2026-12-17T17:00Z/2026-12-18T16:30Z/2026-12-19T19:00Z;_3=…`. A schedule that cannot be read
+fails the run (500). Optional: `EVENT_DAYAFTER_HOURS` (10), `EVENT_PACE_SEC` (1.5, between
+per-contact TextIt reads).
